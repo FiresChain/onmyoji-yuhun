@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import ModalTransition from "../components/ModalTransition.vue";
-import { computed, nextTick, ref, watch } from "vue";
+import { computed, nextTick, onMounted, ref, watch } from "vue";
 import { ArrowDown, ArrowUp, Clipboard, Download, Play, Save, ShieldCheck, Eye, X, LoaderCircle, Search, Settings2 } from "@lucide/vue";
 import { STAT_LABELS, type PlanSummaryDTO, type InventoryRowDTO, type PageDTO, type StatId } from "../../../src/browser.js";
 import { RETENTION_STRATEGIES, normalizeRetentionStrategies, type RetentionStrategySetting } from "../../../src/retention-strategies.js";
@@ -10,6 +10,37 @@ import { useWorkbenchStore } from "../store.js";
 import { formatStatValue, formatNumber } from "../number-format.js";
 
 const store = useWorkbenchStore();
+const forecast = computed(() => store.plan?.capacityForecast);
+const plannedDrops = ref<number | string>(500);
+const longTermReserve = ref<number | string>(500);
+const retainedLimit = ref<number | string>("");
+const reviewPlanId = ref("");
+const reviewPlans = computed(() => store.savedPlans.filter(plan => plan.discardCode || plan.rescueCode));
+const planLibraryUnavailable = ref(false);
+onMounted(async () => {
+  try { await store.loadPlanLibrary(); }
+  catch { planLibraryUnavailable.value = true; }
+});
+watch(reviewPlans, plans => {
+  if (reviewPlanId.value && !plans.some(plan => plan.id === reviewPlanId.value)) reviewPlanId.value = "";
+});
+watch(() => [store.previousLongTerm, store.plan?.longTermGoal, store.desiredFreeSlots] as const, ([previous, goal, desired]) => {
+  if (!goal && store.busy === "正在生成并预演 D/E") return;
+  plannedDrops.value = goal?.plannedDrops ?? previous?.horizon ?? 500;
+  longTermReserve.value = goal?.reserve ?? previous?.reserve ?? (desired || 500);
+  retainedLimit.value = goal?.maximumRetainedPer100 ?? previous?.maximumRetainedPer100 ?? "";
+}, { immediate: true });
+function generateLongTerm(): void {
+  const goal = [Number(plannedDrops.value), Number(longTermReserve.value), retainedLimit.value === "" ? undefined : Number(retainedLimit.value)] as const;
+  if (reviewPlanId.value) void store.generatePlan(...goal, reviewPlanId.value);
+  else void store.generatePlan(...goal);
+}
+const forecastReserve = computed(() => store.plan?.longTermGoal?.reserve ?? store.plan?.desiredFreeSlots);
+function forecastCount(value: number | null): string {
+  if (value !== null) return `${value.toLocaleString("zh-CN")} 件`;
+  if (!forecast.value || forecast.value.status === "insufficient-sample") return "样本不足";
+  return `超过 ${forecast.value.maxDrops.toLocaleString("zh-CN")} 件`;
+}
 const saveOpen = ref(false);
 const saveName = ref("");
 const saveError = ref("");
@@ -193,25 +224,42 @@ function statValue(stat: StatId, value: number | undefined): string {
       <label for="retained-impact-percent">保留项允许影响比例
         <input id="retained-impact-percent" type="number" inputmode="decimal" min="0" max="100" step="0.1" :value="store.retainedImpactPercent" :disabled="!!store.busy" aria-describedby="retained-impact-help" @change="updateRetainedImpactPercent" /> %
       </label>
-      <span id="retained-impact-help">正常池未锁定六星 +0 保留项共 {{ (store.analysis.impactEligibleCount ?? 0).toLocaleString() }} 件，已排除强化规则命中项。最多额外清理 {{ store.retainedImpactLimit.toLocaleString() }} 件。</span>
+      <span id="retained-impact-help">正常池未锁定六星 +0 保留项共 {{ (store.analysis.impactEligibleCount ?? 0).toLocaleString() }} 件，已排除已装备、阵容用件和强化规则命中项。最多额外清理 {{ store.retainedImpactLimit.toLocaleString() }} 件。</span>
       <span id="capacity-target-help">本次至少需清理 {{ store.requiredReleaseForTarget.toLocaleString() }} 件六星御魂 · 空位目标上限 {{ store.desiredFreeSlotsMaximum.toLocaleString() }}</span>
       <span>优先级决定让步顺序，比例限制让步总量。</span>
     </div>
     <div class="code-generation-buttons">
       <button ref="retentionSettingsTrigger" type="button" class="secondary" aria-haspopup="dialog" :disabled="!store.snapshot || !!store.busy" @click="openRetentionSettings"><Settings2 :size="17" aria-hidden="true" />策略设置</button>
       <button v-if="store.plan" class="secondary" :disabled="!store.copyAllowed || !!store.busy || store.planLibraryBusy" @click="openSave"><Save :size="17" />保存方案</button>
-      <button class="primary" :disabled="!store.analysis || !!store.busy || saving" @click="store.generatePlan"><LoaderCircle v-if="store.busy === '正在生成并预演 D/E' || store.busy === '正在更新策略分析'" class="spin" :size="17" /><Play v-else :size="17" />{{ store.busy === '正在生成并预演 D/E' ? '正在生成…' : store.busy === '正在更新策略分析' ? '正在更新分析…' : store.plan ? '重新生成并预演' : '生成并预演' }}</button>
+      <button class="primary" :disabled="!store.analysis || !!store.busy || saving" @click="store.generatePlan()"><LoaderCircle v-if="store.busy === '正在生成并预演 D/E' || store.busy === '正在更新策略分析'" class="spin" :size="17" /><Play v-else :size="17" />{{ store.busy === '正在生成并预演 D/E' ? '正在生成…' : store.busy === '正在更新策略分析' ? '正在更新分析…' : store.plan ? '重新生成并预演' : '生成并预演' }}</button>
     </div>
   </div>
+
+  <form v-if="store.analysis" class="forecast-form" aria-label="长期空位目标" @submit.prevent="generateLongTerm">
+    <label for="planned-drops">计划再获取（件）<input id="planned-drops" v-model.number="plannedDrops" type="number" min="1" max="1000000" step="1" required :disabled="!!store.busy" /></label>
+    <label for="long-term-reserve">整理后预留空位<input id="long-term-reserve" v-model.number="longTermReserve" type="number" min="1" :max="store.analysis.inventoryCapacity?.capacity" step="1" required :disabled="!!store.busy" /></label>
+    <label for="retained-limit">每百件平均净留上限（选填）<input id="retained-limit" v-model.number="retainedLimit" type="number" min="0" max="100" step="0.1" placeholder="不限" :disabled="!!store.busy" /></label>
+    <label for="long-term-review-plan">复核方案（选填）
+      <select id="long-term-review-plan" v-model="reviewPlanId" :disabled="!!store.busy || !reviewPlans.length">
+        <option value="">{{ planLibraryUnavailable ? '方案库暂不可用' : '自动' }}</option>
+        <option v-for="entry in reviewPlans" :key="entry.id" :value="entry.id">{{ entry.name }}</option>
+      </select>
+    </label>
+    <button class="secondary" type="submit" :disabled="!!store.busy">{{ reviewPlanId || store.previousLongTerm ? '复核并优化长期双码' : '按长期空位优化' }}</button>
+  </form>
 
   <template v-if="store.plan">
     <div v-if="store.plan.desiredFreeSlots !== undefined" class="capacity-target-result" role="status" :class="{ 'target-unmet': !store.plan.desiredFreeSlotsReached }">
       <strong>预期空位 {{ store.plan.desiredFreeSlots.toLocaleString() }} · {{ store.plan.desiredFreeSlotsReached ? '预演达标' : `尚差 ${targetShortfall.toLocaleString()} 件六星御魂` }}</strong>
-      <span v-if="store.plan.requiredRelease === 0 && store.plan.finalNewDiscardCount > 0">当前库存已满足空位目标，本次仅执行预置方案，预计清理 {{ store.plan.finalNewDiscardCount.toLocaleString() }} 件。</span>
-      <span v-else-if="store.plan.requiredRelease === 0">当前库存已满足空位目标，本次无需弃置。</span>
+      <span v-if="!store.plan.longTermGoal && store.plan.requiredRelease === 0 && store.plan.finalNewDiscardCount > 0">当前库存已满足空位目标，本次仅执行预置方案，预计清理 {{ store.plan.finalNewDiscardCount.toLocaleString() }} 件。</span>
+      <span v-else-if="!store.plan.longTermGoal && store.plan.requiredRelease === 0">当前库存已满足空位目标，本次无需弃置。</span>
       <span v-else-if="store.plan.desiredFreeSlotsReached">本次预计清理 {{ finalSixStarDiscardCount.toLocaleString() }} 件六星御魂。</span>
       <span v-else>当前规则和影响比例上限下，尚未达到空位目标。</span>
       <span>仅标记弃置不会立即增加空位；这里预估的是最终消耗或移除这些御魂后的容量。</span>
+    </div>
+    <div v-if="store.plan.protectedPresetConflictCount" class="inline-warning" role="alert">
+      预设双码会净弃置 {{ store.plan.protectedPresetConflictCount }} 件已装备御魂、阵容用件或已启用策略的提升候选。请锁定冲突御魂并导入新快照，或调整预设。复制与导出已阻止。
+      <details v-if="store.plan.presetConflicts?.length"><summary>查看冲突御魂与规则</summary><ul class="preset-conflicts"><li v-for="row in store.plan.presetConflicts" :key="row.row">第 {{ row.row }} 件 · {{ row.suit }} {{ row.position }} 号 · {{ STAT_LABELS[row.mainStat] }} · {{ row.subStatValues?.map(s => STAT_LABELS[s.stat] + ' ' + formatStatValue(s.stat, s.value)).join('、') }} · {{ row.matchedRuleNames.join('、') }}</li></ul></details>
     </div>
     <div v-if="store.plan.retentionImpact" class="capacity-target-result" data-testid="retained-impact-result" role="status">
       <strong>实际影响保留项 {{ impactRows.length.toLocaleString() }} 件 / {{ store.plan.retentionImpact.budget.toLocaleString() }} 件额度 · {{ formatNumber(store.plan.retentionImpact.actualPercent, store.displayDecimalPlaces) }}%</strong>
@@ -227,6 +275,34 @@ function statValue(stat: StatId, value: number | undefined): string {
       <div data-testid="plan-capacity-after-free"><span>应用后空位</span><strong>{{ store.plan.capacityProjection.after.overCapacityCount > 0 ? `超出 ${store.plan.capacityProjection.after.overCapacityCount.toLocaleString()}` : store.plan.capacityProjection.after.freeSlots.toLocaleString() }}</strong></div>
     </div>
     <div v-if="store.plan.cleanupComparison && store.plan.cleanupComparison.affectedCount > 0" class="inline-warning cleanup-difference-note">未纳入方案 {{ store.plan.cleanupComparison.missedMarkedCount.toLocaleString() }} 件 · 额外清理 {{ store.plan.cleanupComparison.extraCleanupCount.toLocaleString() }} 件。达到空位目标即可，无需清理全部标记。</div>
+    <section v-if="forecast" class="capacity-forecast" aria-labelledby="forecast-title">
+      <h2 id="forecast-title">持续获取御魂后，多久再满仓？</h2>
+      <dl>
+        <div><dt>每百件预计净留（占用空位）</dt><dd>{{ forecast.modeledRetainedPer100 == null ? '样本不足' : formatNumber(forecast.modeledRetainedPer100, store.displayDecimalPlaces) + ' 件' }}</dd></div>
+        <div v-if="forecast.retainedPer100Quantiles?.median != null"><dt>每百件净留（P10 / 中位 / P90）</dt><dd>{{ forecast.retainedPer100Quantiles.p10 }} / {{ forecast.retainedPer100Quantiles.median }} / {{ forecast.retainedPer100Quantiles.p90 }} 件</dd></div>
+        <div v-if="forecast.freeSlotsAtHorizon?.p10 != null && store.plan.longTermGoal"><dt>再获取 {{ store.plan.longTermGoal.plannedDrops.toLocaleString() }} 件后整理可留空位（保守 P10 / 中位）</dt><dd>{{ forecast.freeSlotsAtHorizon.p10.toLocaleString() }} / {{ forecast.freeSlotsAtHorizon.median?.toLocaleString() }} 格</dd></div>
+        <div><dt>首次满仓前可再获取</dt><dd>{{ forecastCount(forecast.firstFullDrops) }}</dd></div>
+        <div v-if="forecast.reserveLossDrops"><dt>整理后首次低于 {{ forecastReserve?.toLocaleString() }} 空位（保守 P10）</dt><dd>{{ forecastCount(forecast.reserveLossDrops.p10) }}</dd></div>
+        <div><dt>累计获取至整理后仍满仓（中位数）</dt><dd>{{ forecastCount(forecast.finalFullDrops.median) }}</dd></div>
+      </dl>
+      <p v-if="forecast.status === 'insufficient-sample'">快照中有 {{ forecast.sourceSampleSize.toLocaleString() }} 件六星 +0 御魂，估算后续掉落至少需要 {{ forecast.minimumSourceSampleSize }} 件。</p>
+      <template v-else>
+        <p v-if="forecast.runCount && forecast.finalFullDrops.p10 !== null">整理后仍满仓的第 10 至 90 百分位为 {{ forecastCount(forecast.finalFullDrops.p10) }} 至 {{ forecastCount(forecast.finalFullDrops.p90) }}。</p>
+        <p v-if="forecast.observedRuns < forecast.runCount">{{ forecast.runCount - forecast.observedRuns }} / {{ forecast.runCount }} 次模拟在累计 {{ forecast.maxDrops.toLocaleString() }} 件时仍能腾出空位。</p>
+      </template>
+      <p v-if="forecast.samplingMethod === 'fixed'">当前没有 D 弃置规则，每新增一件六星御魂就占用一个空位。</p>
+      <p v-else-if="forecast.samplingMethod === 'chronological-block'">按获取时间连续抽取 {{ forecast.blockSize }} 件一批，保留集中刷取时的波动。</p>
+      <p v-else-if="forecast.samplingMethod === 'iid'">{{ forecast.samplingFallbackReason === 'single-observed-outcome' ? '样本只出现一种筛选结果，估算已计入未观测结果的可能。' : '获取时间或连续批次数量不足，按单件随机估算，集中刷取时的波动可能更大。' }}</p>
+      <p v-if="store.plan.futureValueProtection?.legacyTargetCount">有 {{ store.plan.futureValueProtection.legacyTargetCount }} 个式神沿用旧搭配结果，重新计算可补齐高初值御魂的提升评估。</p>
+      <p v-if="store.plan.futureValueProtection?.presetFutureRiskRuleCount">现有预设中有 {{ store.plan.futureValueProtection.presetFutureRiskRuleCount }} 条弃置规则可能命中以后获得的受保护形态，捡回码未完全覆盖。涉及{{ store.plan.futureValueProtection.presetFutureRiskRuleNames?.join('、') }}。</p>
+      <p v-if="store.plan.longTermGoal && forecastReserve && forecast.firstFullDrops >= forecastReserve">要一直留足 {{ forecastReserve.toLocaleString() }} 格，本轮再获取 {{ Math.max(0, forecast.firstFullDrops - forecastReserve).toLocaleString() }} 件就应整理；后续可复用同一双码。</p>
+      <p v-if="!store.teamCalculations.some(report => report.successfulCount > 0)">当前未纳入个人阵容搭配结果，阵容专属提升需要先计算搭配。</p>
+      <p>按 {{ forecast.sourceSampleSize.toLocaleString() }} 件六星 +0 的套装和属性组合估算，样本受以往筛选影响。每次整理先用 D 标记，再用 E 捡回，核对后移除本轮净弃置。预测期间按强化、锁定和阵容目标均无变动估算。</p>
+      <p v-if="store.plan.longTermGoal" role="status">再获取 {{ store.plan.longTermGoal.plannedDrops.toLocaleString() }} 件后预留 {{ forecastReserve?.toLocaleString() }} 个空位<span v-if="store.plan.longTermGoal.maximumRetainedPer100 !== undefined">，每百件平均净留上限 {{ store.plan.longTermGoal.maximumRetainedPer100 }} 件</span>。{{ store.plan.protectedPresetConflictCount ? '本次有保护冲突，不能使用此方案。' : store.plan.longTermGoal.reached === null ? '样本不足，无法判断。' : store.plan.longTermGoal.reached ? '本方案达到长期目标。' : '已比较的方案未达到全部目标。' }}常规首清空位 {{ store.plan.longTermGoal.baselineFreeSlots.toLocaleString() }} 个，本方案 {{ forecast.firstFullDrops.toLocaleString() }} 个。</p>
+      <p v-if="store.plan.longTermGoal?.previousPlan === 'reused'">复核通过，本次沿用原码。</p>
+      <p v-else-if="store.plan.longTermGoal?.previousPlan === 'replaced'">本次复核生成了新的长期方案。</p>
+    </section>
+    <p v-else-if="store.plan.capacityProjection" class="forecast-legacy">重新生成双码即可查看持续入库预估。</p>
     <section v-if="store.plan.presetCoverage?.rules.length" aria-labelledby="preset-preview-title">
       <div class="section-toolbar unframed">
         <div>
@@ -268,7 +344,7 @@ function statValue(stat: StatId, value: number | undefined): string {
             <button class="icon-button" :title="`导出${pool.title}二维码图片`" :disabled="!store.copyAllowed || !pool.value" @click="store.downloadCode(pool.kind)"><Download :size="17" /></button>
           </div>
         </header>
-        <div class="generated-code-value"><label :for="`generated-code-${pool.code}`">{{ pool.title }}</label><textarea :id="`generated-code-${pool.code}`" readonly :value="pool.value ?? `当前方案无需 ${pool.code} 码`" rows="3"></textarea></div>
+        <div v-if="store.copyAllowed" class="generated-code-value"><label :for="`generated-code-${pool.code}`">{{ pool.title }}</label><textarea :id="`generated-code-${pool.code}`" readonly :value="pool.value ?? `当前方案无需 ${pool.code} 码`" rows="3"></textarea></div>
         <div class="generated-rule-list">
           <div v-for="group in pool.groups" :key="`${pool.code}:${group.index}`" class="generated-rule" :data-testid="`preview-rule-${pool.code}-${group.index}`">
             <div class="generated-rule-row"><span class="generated-rule-name"><strong>{{ group.name }}</strong><small><template v-if="store.plan.presetRulesPreserved">{{ group.index < pool.presetCount ? '预置' : '追加' }} · </template>{{ group.criteria?.types.join(' / ') || '全部御魂套装' }}</small></span><span class="generated-rule-count">命中 {{ group.expected.toLocaleString() }} 件</span>
@@ -371,6 +447,17 @@ function statValue(stat: StatId, value: number | undefined): string {
 </template>
 
 <style scoped>
+.capacity-forecast { margin-bottom: 22px; }
+.preset-conflicts { max-height: 240px; overflow: auto; padding-left: 20px; }
+.capacity-forecast h2 { margin: 0 0 10px; }
+.capacity-forecast dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 150px), 1fr)); gap: 12px 18px; margin: 0; padding: 14px; border: 1px solid var(--line); background: var(--paper); }
+.capacity-forecast dt, .capacity-forecast p, .forecast-legacy { color: var(--muted); font-size: 12px; line-height: 1.6; }
+.capacity-forecast dd { margin: 4px 0 0; font-size: 18px; font-variant-numeric: tabular-nums; }
+.capacity-forecast p { margin: 6px 0; }
+.forecast-form { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.forecast-form label { display: grid; gap: 4px; color: var(--muted); font-size: 12px; }
+.forecast-form input { width: 100%; max-width: 160px; box-sizing: border-box; padding: 8px; border: 1px solid var(--line); border-radius: 6px; }
+.forecast-form select { width: 100%; max-width: 220px; }
 .code-generation-actions { display: flex; align-items: center; justify-content: space-between; gap: 18px; flex-wrap: wrap; margin-bottom: 16px; }
 .code-generation-buttons { display: flex; gap: 10px; margin-left: auto; flex-wrap: wrap; }
 .retention-settings-dialog { width: min(460px, 100%); }

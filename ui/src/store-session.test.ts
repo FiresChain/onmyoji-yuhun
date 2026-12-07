@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { YuhunWorkflow, filterShareFromDraft, type TeamCalculationReportDTO, type YuhunFilterShare } from "../../src/browser.js";
 import { createBuiltinPresetRules } from "../../src/builtin-preset.js";
 import { defaultRetentionStrategies } from "../../src/retention-strategies.js";
+import type { YuhunFilterDraftGroup } from "../../src/types.js";
 import type { StoredWorkbenchSessionV1, WorkbenchSessionV1 } from "./persistence.js";
 import { useWorkbenchStore } from "./store.js";
 import { exportPlanFile, parsePlanFile, type SavedPlan } from "./plan-library.js";
@@ -65,11 +66,11 @@ beforeEach(() => {
   persistence.plans.mockImplementation(async () => structuredClone(savedLibrary));
   persistence.putPlan.mockImplementation(async (plan: SavedPlan) => { savedLibrary = [...savedLibrary.filter(entry => entry.id !== plan.id), structuredClone(plan)]; });
   persistence.deletePlan.mockImplementation(async (id: string) => { savedLibrary = savedLibrary.filter(entry => entry.id !== id); });
-  const json = { version: "test", timestamp: "test", data: { hero_equips: [{ id: "synthetic", equip_id: 1, suit_id: 300010, pos: 1, quality: 6, level: 0, born: 0, lock: false, garbage: false, base_attr: { type: "Speed", value: 12 }, attrs: [], random_attrs: [], random_attr_rates: [], single_attrs: [] }] } };
+  const json = { version: "test", timestamp: "test", data: { hero_equips: [{ id: "synthetic", equip_id: 1, suit_id: 300010, pos: 1, quality: 6, level: 0, born: 0, lock: false, garbage: false, base_attr: { type: "HpRate", value: .1 }, attrs: [], random_attrs: [], random_attr_rates: [], single_attrs: [] }] } };
   const original = json.data.hero_equips[0]!;
   json.data.hero_equips = [
     ...Array.from({ length: 501 }, (_, i) => ({ ...original, id: `drop-${i}` })),
-    ...Array.from({ length: 5499 }, (_, i) => ({ ...original, id: `locked-${i}`, lock: true }))
+    ...Array.from({ length: 5499 }, (_, i) => ({ ...original, id: `locked-${i}`, lock: true, level: 3 }))
   ];
   const snapshotBuffer = new TextEncoder().encode(JSON.stringify(json)).buffer;
   const workflow = new YuhunWorkflow();
@@ -329,6 +330,182 @@ describe("dual-code session persistence", () => {
     await restored.generatePlan();
     expect(restored.plan?.desiredFreeSlotsReached).toBe(true);
     expect(restored.plan?.discardCode).toBeNull();
+  });
+  it("optimizes the future reserve through encoding and restores the same verified plan", async () => {
+    const json = JSON.parse(new TextDecoder().decode(saved.snapshotBuffer));
+    const original = json.data.hero_equips[0];
+    json.data.hero_equips = Array.from({ length: 6_000 }, (_, index) => ({
+      ...original, id: String(index), pos: index % 3,
+      base_attr: { type: ["Attack", "HpRate", "Defense"][index % 3], value: 1 },
+      level: index < 900 ? 0 : 3, lock: index >= 900
+    }));
+    const snapshotBuffer = new TextEncoder().encode(JSON.stringify(json)).buffer;
+    const sha = createHash("sha256").update(new Uint8Array(snapshotBuffer)).digest("hex");
+    const snapshotSummary = new YuhunWorkflow().importSnapshot(json, sha);
+    saved = { snapshotBuffer, session: { ...saved.session, snapshotSha256: sha, snapshotSummary } };
+    const store = newStore();
+    await store.restoreLocalSession();
+    store.setDesiredFreeSlots(200);
+    await store.generatePlan();
+    const baseline = store.plan!.capacityForecast!;
+    expect(baseline.firstFullDrops).toBe(300);
+    await store.generatePlan(500);
+    expect(store.error).toBeNull();
+    expect(store.plan?.longTermGoal).toMatchObject({ plannedDrops: 500, reached: true, reserve: 200, previousPlan: "none", baselineFreeSlots: 300 });
+    expect(store.plan?.capacityForecast?.reserveLossDrops?.p10).toBeGreaterThan(500);
+    expect(store.plan?.desiredFreeSlots).toBe(200);
+    expect(store.plan?.retentionImpact?.affectedItems).toEqual([]);
+    const restored = newStore();
+    await restored.restoreLocalSession();
+    expect(restored.plan?.capacityForecast).toEqual(store.plan?.capacityForecast);
+    expect(restored.plan?.longTermGoal).toEqual(store.plan?.longTermGoal);
+    await restored.generatePlan();
+    expect(restored.plan?.capacityForecast).toEqual(baseline);
+    expect(restored.plan?.longTermGoal).toBeUndefined();
+  });
+  it("replays the previous codes after a same-account refresh and separates other accounts", async () => {
+    const json = JSON.parse(new TextDecoder().decode(saved.snapshotBuffer));
+    json.data.player = { id: 42, server_id: 7 };
+    const bytes = () => new TextEncoder().encode(JSON.stringify(json)).buffer;
+    const sha = createHash("sha256").update(new Uint8Array(bytes())).digest("hex");
+    const snapshotSummary = new YuhunWorkflow().importSnapshot(json, sha);
+    saved = { snapshotBuffer: bytes(), session: { ...saved.session, snapshotSha256: sha, snapshotSummary } };
+    const store = newStore();
+    await store.restoreLocalSession();
+    store.setDesiredFreeSlots(300);
+    store.setRetainedImpactPercent(1);
+    await store.generatePlan(100, 200, 5);
+    const first = store.plan;
+    expect(first?.discardCode).toBeTruthy();
+    expect(first?.longTermGoal?.reached).toBe(true);
+    expect(first?.retentionImpact?.affectedItems).toEqual([]);
+    const restored = newStore();
+    await restored.restoreLocalSession();
+    const file = () => ({ arrayBuffer: async () => bytes() }) as File;
+    json.data.hero_equips.push({ ...json.data.hero_equips[0], id: "later-drop" });
+    await restored.importSnapshot(file());
+    expect(restored.plan).toBeNull();
+    expect(restored.previousLongTerm?.horizon).toBe(100);
+    expect(restored.desiredFreeSlots).toBe(300);
+    expect(restored.retainedImpactPercent).toBe(1);
+    await restored.runAnalysis();
+    api.encode.mockClear();
+    await restored.generatePlan(100, 200, 5);
+    expect(restored.error).toBeNull();
+    expect(restored.plan?.longTermGoal?.previousPlan).toBe("reused");
+    expect(restored.plan?.discardCode).toBe(first?.discardCode);
+    expect(restored.plan?.capacityForecast?.sourceSampleSize).toBe(first!.capacityForecast!.sourceSampleSize + 1);
+    expect(api.encode).not.toHaveBeenCalled();
+    expect(api.decode).toHaveBeenCalledWith(first!.discardCode);
+    json.data.player.server_id = 8;
+    await restored.importSnapshot(file());
+    expect(restored.previousLongTerm).toBeUndefined();
+    expect(restored.retainedImpactPercent).toBe(0);
+  });
+  function savedReviewShares(id = headerHex, risky = false): void {
+    const groups: YuhunFilterDraftGroup[] = [
+      { name: "库中原弃置", criteria: { types: ["招财猫"], positions: [2], stars: [6], levelRanges: ["0-2"], mainStats: ["hpPercent"], subStatCounts: ["lessThan2"], subStats: [{ stat: "speed", requirement: "exclude" }] } }
+    ];
+    if (risky) groups.push({ name: "误伤速度", criteria: { types: ["针女"], stars: [6], levelRanges: ["0-2"], subStats: [{ stat: "speed", requirement: "include" }] } });
+    const discard = filterShareFromDraft({ headerHex: id, planKind: "discard", groups });
+    const rescue = filterShareFromDraft({ headerHex: id, planKind: "enhance", groups: [{ name: "库中原捞回", criteria: { types: ["火灵"], stars: [6], levelRanges: ["0-2"] } }] });
+    const decode = api.decode.getMockImplementation()!;
+    api.decode.mockImplementation(code => code === "library-d" ? Promise.resolve(discard) : code === "library-e" ? Promise.resolve(rescue) : decode(code));
+  }
+
+  it("reviews a saved imported pair from its original code text with no previous long-term run", async () => {
+    savedReviewShares();
+    const store = newStore();
+    await store.restoreLocalSession();
+    const library = await store.importSavedPlan({ name: "正在用的方案", discardCode: "library-d", rescueCode: "library-e" });
+    // Only the actual codec output can establish the saved group names and conditions.
+    savedLibrary = [{ ...library, criteria: { discard: [], rescue: [] } }];
+    const restored = newStore();
+    await restored.restoreLocalSession();
+    expect(restored.previousLongTerm).toBeUndefined();
+    api.decode.mockClear();
+    await restored.generatePlan(100, 200, 5, library.id);
+    expect(restored.error).toBeNull();
+    expect(restored.copyAllowed).toBe(true);
+    expect(restored.plan).toMatchObject({ discardCode: "library-d", rescueCode: "library-e", longTermGoal: { previousPlan: "reused", reached: true } });
+    expect(restored.plan?.groups.map(group => group.name)).toEqual(expect.arrayContaining(["库中原弃置", "库中原捞回"]));
+    expect(api.decode.mock.calls).toEqual([["library-d"], ["library-e"]]);
+    expect(api.encode).not.toHaveBeenCalled();
+    await restored.generatePlan(100, 200, 5, library.id);
+    expect(api.decode).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(["future-risk", "other-account", "preset-prefix"] as const)("replaces a saved pair when review finds %s", async (failure) => {
+    savedReviewShares(failure === "other-account" ? "34".repeat(16) : headerHex, failure === "future-risk");
+    const store = newStore();
+    await store.restoreLocalSession();
+    await store.importYuhunUserId("source");
+    if (failure === "preset-prefix") {
+      store.savePresetRule({ pool: "discard", label: "当前预设", suits: ["三味"], positions: [], mainStats: [], requiredSubStats: [], subStatCounts: [] });
+      await store.runAnalysis();
+    }
+    const library = await store.importSavedPlan({ name: "待复核方案", discardCode: "library-d", rescueCode: "library-e" });
+    await store.generatePlan(100, 200, 5, library.id);
+    expect(store.error).toBeNull();
+    expect(store.copyAllowed).toBe(true);
+    expect(store.plan?.longTermGoal?.previousPlan).toBe("replaced");
+    expect(store.plan?.discardCode).toMatch(/^synthetic-/);
+    expect(store.plan?.rescueCode).not.toBe("library-e");
+    expect(store.plan?.groups.some(group => group.name === "误伤速度")).toBe(false);
+    if (failure === "other-account") expect(store.notice).toContain("用户 ID 与设置不一致");
+    expect(api.encode.mock.calls.every(([draft]) => draft.id === headerHex)).toBe(true);
+  });
+  it("keeps a temporary decoder failure separate from a failed safety review", async () => {
+    savedReviewShares();
+    const store = newStore();
+    await store.restoreLocalSession();
+    const library = await store.importSavedPlan({ name: "待复核方案", discardCode: "library-d", rescueCode: "library-e" });
+    const restored = newStore();
+    await restored.restoreLocalSession();
+    api.decode.mockRejectedValueOnce(new Error("429 request for private code library-d"));
+    await restored.generatePlan(100, 200, 5, library.id);
+    expect(restored.error?.message).toContain("请求过于频繁");
+    expect(restored.error?.message).not.toContain("library-d");
+    expect(restored.plan).toBeNull();
+    expect(api.encode).not.toHaveBeenCalled();
+    await restored.generatePlan(100, 200, 5, library.id);
+    expect(restored.error).toBeNull();
+    expect(restored.plan?.discardCode).toBe("library-d");
+  });
+  it("reads actual yyx equipment and blocks a conflicting preset even without any team calculation", async () => {
+    const json = JSON.parse(new TextDecoder().decode(saved.snapshotBuffer));
+    json.data.heroes = [{ equips: ["drop-0"] }];
+    const buffer = new TextEncoder().encode(JSON.stringify(json)).buffer;
+    const sha = createHash("sha256").update(new Uint8Array(buffer)).digest("hex");
+    const summary = new YuhunWorkflow().importSnapshot(json, sha);
+    saved = { snapshotBuffer: buffer, session: { ...saved.session, snapshotSha256: sha, snapshotSummary: summary } };
+    const store = newStore();
+    await store.restoreLocalSession();
+    store.savePresetRule({ pool: "discard", label: "清理二号位", suits: [], positions: [2], mainStats: [], requiredSubStats: [], subStatCounts: [] });
+    await store.runAnalysis();
+    await store.generatePlan(100, 200);
+    expect(store.plan?.protectedPresetConflictCount).toBe(1);
+    expect(store.plan?.discardCode).toBeNull();
+    expect(api.encode).not.toHaveBeenCalled();
+    expect(store.plan?.presetConflicts).toMatchObject([{ row: 1, position: 2, matchedRuleNames: ["清理二号位"] }]);
+    expect(store.copyAllowed).toBe(false);
+    expect(store.previousLongTerm).toBeUndefined();
+    json.data.hero_equips.push(json.data.hero_equips[0]);
+    await store.importSnapshot({ arrayBuffer: async () => new TextEncoder().encode(JSON.stringify(json)).buffer } as File);
+    expect(store.error?.message).toContain("重复的御魂 ID");
+    expect(store.snapshot?.sha256).toBe(sha);
+  });
+  it("invalidates pre-protection copy permissions on restore", async () => {
+    const store = newStore();
+    await store.restoreLocalSession();
+    await store.generatePlan();
+    const { protectedPresetConflictCount, ...legacy } = saved.session.plan!;
+    expect(protectedPresetConflictCount).toBe(0);
+    saved = { ...saved, session: { ...saved.session, plan: legacy } };
+    const restored = newStore();
+    await restored.restoreLocalSession();
+    expect(restored.copyAllowed).toBe(false);
+    expect(restored.plan).toBeNull();
   });
   it("persists strategy changes atomically and refreshes analysis from existing team reports", async () => {
     legacyEquippedReport();

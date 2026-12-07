@@ -5,11 +5,65 @@ import { defaultRetentionStrategies, type RetentionStrategySetting } from "../..
 import { emptyYuhunFilter } from "../yuhun-filter.js";
 import Codes from "./codes.vue";
 
-const { mockStore } = vi.hoisted(() => ({ mockStore: { plan: null as any, analysis: null as any, snapshot: {} as object | null, gateState: {}, retentionStrategies: [] as RetentionStrategySetting[], teamCalculations: [], setRetentionStrategies: vi.fn(), retainedImpactPercent: 0, retainedImpactLimit: 0, setRetainedImpactPercent: vi.fn(), displayDecimalPlaces: 2, copyAllowed: false, busy: null as string | null, desiredFreeSlots: 500, desiredFreeSlotsMaximum: 2800, requiredReleaseForTarget: 316, setDesiredFreeSlots: vi.fn(), queryPreviewYuhun: vi.fn() } }));
+const { mockStore } = vi.hoisted(() => ({ mockStore: { plan: null as any, analysis: null as any, snapshot: {} as object | null, gateState: {}, retentionStrategies: [] as RetentionStrategySetting[], teamCalculations: [], setRetentionStrategies: vi.fn(), retainedImpactPercent: 0, retainedImpactLimit: 0, setRetainedImpactPercent: vi.fn(), displayDecimalPlaces: 2, copyAllowed: false, busy: null as string | null, desiredFreeSlots: 500, desiredFreeSlotsMaximum: 2800, requiredReleaseForTarget: 316, setDesiredFreeSlots: vi.fn(), queryPreviewYuhun: vi.fn(), generatePlan: vi.fn(), loadPlanLibrary: vi.fn(async () => {}), savedPlans: [] as Array<{ id: string; name: string; discardCode: string | null; rescueCode: string | null }> } }));
 vi.mock("../store.js", () => ({ useWorkbenchStore: () => mockStore }));
 vi.mock("../manual-target-config.js", () => ({ yuhunImage: () => null, yuhunDisplayName: (name: string) => name, yuhunCategory: () => "其他" }));
 
 describe("generated rule inspection", () => {
+  it("shows censored reserve estimates and submits the chosen drop horizon", async () => {
+    mockStore.analysis = {};
+    mockStore.plan = { groups: [], desiredFreeSlots: 500, desiredFreeSlotsReached: true,
+      capacityForecast: { sourceSampleSize: 100, status: "observation-limit", maxDrops: 1_000_000,
+        samplingMethod: "chronological-block", blockSize: 100, retainedPer100Quantiles: { p10: 0, median: 1, p90: 4 }, retainedPer100: 0.1, firstFullDrops: 1800, reserveLossDrops: { p10: 900000, median: null, p90: null },
+        finalFullDrops: { p10: 950000, median: null, p90: null }, runCount: 100, observedRuns: 10 } };
+    const wrapper = mount(Codes);
+    const forecast = wrapper.get('section[aria-labelledby="forecast-title"]');
+    expect(forecast.text()).toContain('1,800 件');
+    expect(forecast.text()).toContain('超过 1,000,000 件');
+    expect(forecast.text()).toContain('90 / 100 次模拟');
+    expect(forecast.text()).toContain("0 / 1 / 4 件");
+    expect(forecast.text()).toContain("连续抽取 100 件");
+    await wrapper.get('#planned-drops').setValue(2500);
+    await wrapper.get('#long-term-reserve').setValue(600);
+    await wrapper.get('#retained-limit').setValue(35);
+    await wrapper.get('form[aria-label="长期空位目标"]').trigger('submit');
+    expect(mockStore.generatePlan).toHaveBeenCalledWith(2500, 600, 35);
+    wrapper.unmount();
+    mockStore.analysis = null;
+  });
+  it("lets the user pick a code pair from the library for long-term review", async () => {
+    mockStore.analysis = {};
+    mockStore.plan = null;
+    mockStore.savedPlans = [
+      { id: "saved", name: "正在使用", discardCode: "old-d", rescueCode: "old-e" },
+      { id: "empty", name: "空方案", discardCode: null, rescueCode: null }
+    ];
+    const wrapper = mount(Codes);
+    expect(mockStore.loadPlanLibrary).toHaveBeenCalled();
+    const select = wrapper.get('#long-term-review-plan');
+    expect(select.findAll('option').map(option => option.text())).toEqual(["自动", "正在使用"]);
+    expect((select.element as HTMLSelectElement).value).toBe("");
+    await select.setValue("saved");
+    const form = wrapper.get('form[aria-label="长期空位目标"]');
+    expect(form.get('button[type="submit"]').text()).toBe("复核并优化长期双码");
+    await form.trigger('submit');
+    expect(mockStore.generatePlan).toHaveBeenLastCalledWith(500, 500, undefined, "saved");
+    wrapper.unmount();
+    mockStore.savedPlans = [];
+    mockStore.analysis = null;
+  });
+  it("shows the conflicting inventory and withholds the code text as well as the copy controls", () => {
+    mockStore.copyAllowed = false;
+    mockStore.plan = { groups: [], discardCode: "blocked-example", protectedPresetConflictCount: 1,
+      presetConflicts: [{ row: 5, position: 2, suit: "招财猫", mainStat: "speed", matchedRuleNames: ["旧预设"] }] };
+    const wrapper = mount(Codes);
+    expect(wrapper.get('[role="alert"]').text()).toContain("第 5 件 · 招财猫 2 号");
+    expect(wrapper.get('[role="alert"]').text()).toContain("旧预设");
+    expect(wrapper.find("#generated-code-D").exists()).toBe(false);
+    expect(wrapper.get('button[title="复制弃置码"]').attributes("disabled")).toBeDefined();
+    expect(wrapper.get('button[title="导出弃置码二维码图片"]').attributes("disabled")).toBeDefined();
+    wrapper.unmount();
+  });
   it("shows final free-slot controls and a shortfall independently of copy gates", async () => {
     mockStore.analysis = {};
     mockStore.plan = {

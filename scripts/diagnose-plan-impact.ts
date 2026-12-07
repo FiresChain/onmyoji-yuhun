@@ -1,6 +1,8 @@
 /** Read a private diagnostic export locally; print aggregate counts only. Never encode or upload. */
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { parseArgs } from "node:util";
+import { normalizeRetentionStrategies } from "../src/retention-strategies.js";
 import { readFile } from "node:fs/promises";
 import { YuhunWorkflow, type AnalyzeInput, type AnalysisSummaryDTO, type GeneratePlanInput } from "../src/workflow.js";
 import { parseGameSnapshot } from "../src/yyx.js";
@@ -17,7 +19,11 @@ interface DiagnosticSession {
   analysis: AnalysisSummaryDTO | null;
 }
 
-const [path, targetText = "500", ...percentTexts] = process.argv.slice(2);
+const { positionals: [path, targetText = "500", ...percentTexts], values } = parseArgs({
+  args: process.argv.slice(2), allowPositionals: true,
+  options: { drops: { type: "string" }, reserve: { type: "string" }, "max-retained": { type: "string" } }
+});
+if (!values.drops && (values.reserve || values["max-retained"])) throw new Error("长期预留和净留上限需同时提供 --drops");
 if (!path) throw new Error("用法：node --import tsx scripts/diagnose-plan-impact.ts <私有诊断文件> [预期空位=500] [比例，如 0 1 3 5]");
 const data = JSON.parse(await readFile(path, "utf8")) as { snapshotText: string; snapshotSha256: string; session: DiagnosticSession };
 assert.equal(createHash("sha256").update(data.snapshotText).digest("hex"), data.snapshotSha256, "快照哈希不匹配");
@@ -33,20 +39,20 @@ const rules: AnalysisRuleInput[] = session.presetRules.filter(rule => rule.enabl
 }));
 const workflow = new YuhunWorkflow();
 workflow.importSnapshot(JSON.parse(data.snapshotText), data.snapshotSha256);
-const analysis = workflow.analyze({ ...session.settings, templateIds: session.settings.templateIds.filter((id): id is "zhaocai-speed" | "scattered-speed" => id === "zhaocai-speed" || id === "scattered-speed"), rules, teamReports: session.teamCalculations });
-assert.equal(analysis.markedDiscardProjection.discardCount, session.analysis?.markedDiscardProjection.discardCount, "重算标记数量与诊断不一致");
+const retentionStrategies = normalizeRetentionStrategies(session.settings.retentionStrategies);
+const analysis = workflow.analyze({ ...session.settings, defaultDisposition: session.settings.defaultDisposition ?? "discard", retentionStrategies, templateIds: session.settings.templateIds.filter((id): id is "zhaocai-speed" | "scattered-speed" => id === "zhaocai-speed" || id === "scattered-speed"), rules, teamReports: session.teamCalculations });
 const items = parseGameSnapshot(JSON.parse(data.snapshotText)).items;
-const decisions = buildYuhunDecisionRows(items, rules, session.teamCalculations, session.settings.defaultDisposition, session.settings.retentionStrategies);
+const decisions = buildYuhunDecisionRows(items, rules, session.teamCalculations, session.settings.defaultDisposition ?? "discard", retentionStrategies);
 const presetShare = (pool: AnalysisRuleInput["pool"]) => {
   const groups = rules.filter(rule => rule.pool === pool).map(rule => ({ name: rule.label, criteria: rule.criteria }));
-  return session.settings.retentionStrategies !== undefined && groups.length
+  return groups.length
     ? filterShareFromDraft({ headerHex: "00".repeat(16), planKind: pool, groups }) : null;
 };
 const presetPreview = previewDualFilterShares({ items, discardShare: presetShare("discard"), rescueShare: presetShare("enhance") });
 const presetDiscardIds = new Set(presetPreview.finalNewDiscardIds);
 const eligible = new Set(items.filter((item, index) => {
   const row = decisions[index]!;
-  return row.disposition === "retain" && item.star === 6 && item.level === 0 && !item.lock && !item.garbage && !row.matchedRules?.some(rule => rule.pool === "enhance");
+  return row.disposition === "retain" && !row.teamSelected && !item.equipped && item.star === 6 && item.level === 0 && !item.lock && !item.garbage && !row.matchedRules?.some(rule => rule.pool === "enhance");
 }).map(item => item.id));
 const marked = new Set(items.filter((item, index) => !item.lock && !item.garbage && (
   presetDiscardIds.has(item.id) || (decisions[index]!.disposition === "discard" && item.star === 6 && item.level === 0)
@@ -54,10 +60,15 @@ const marked = new Set(items.filter((item, index) => !item.lock && !item.garbage
 const desiredFreeSlots = Number(targetText);
 assert.ok(Number.isSafeInteger(desiredFreeSlots) && desiredFreeSlots >= 0);
 const percentages = percentTexts.length ? percentTexts.map(Number) : [0, 1, 3, 5];
-console.log(JSON.stringify({ marked: marked.size, eligible: eligible.size, capacity: analysis.inventoryCapacity }));
-for (const retainedImpactPercent of percentages) {
+console.log(JSON.stringify({ marked: marked.size, previouslyMarkedSixStar: session.analysis?.markedDiscardProjection.discardCount ?? null,
+  currentMarkedSixStar: analysis.markedDiscardProjection.discardCount, eligible: eligible.size, capacity: analysis.inventoryCapacity }));
+for (const retainedImpactPercent of percentages) for (const plannedDrops of new Set([0, Number(values.drops ?? 0)])) {
   const started = performance.now();
-  const generated = workflow.generatePlan({ staticPolicy: session.settings.staticPolicy, desiredFreeSlots, retainedImpactPercent });
+  const generated = workflow.generatePlan({
+    staticPolicy: session.settings.staticPolicy, desiredFreeSlots, retainedImpactPercent, plannedDrops,
+    ...(values.reserve === undefined ? {} : { longTermReserve: Number(values.reserve) }),
+    ...(values["max-retained"] === undefined ? {} : { maximumRetainedPer100: Number(values["max-retained"]) })
+  });
   const plan = generated.summary, impact = plan.retentionImpact!;
   const preview = previewDualFilterShares({ items,
     discardShare: generated.discardDraft && filterShareFromDraft(generated.discardDraft),
@@ -71,9 +82,9 @@ for (const retainedImpactPercent of percentages) {
   assert.deepEqual(preview.incidentalRestoreIds, presetPreview.incidentalRestoreIds, "新增规则改变了预置历史捞回范围");
   assert.ok([...presetDiscardIds].every(id => preview.finalNewDiscardIds.includes(id)), "新增规则改变了预置弃置结果");
   assert.ok(plan.discardGroupCount <= 60 && plan.rescueGroupCount <= 60);
-  assert.equal(workflow.getGateState().retainedItemsProtected, true);
-  console.log(JSON.stringify({ percent: retainedImpactPercent, budget: impact.budget, affected: affected.length,
+  assert.equal(workflow.getGateState().retainedItemsProtected, plan.protectedPresetConflictCount === 0);
+  console.log(JSON.stringify({ percent: retainedImpactPercent, plannedDrops, protectedPresetConflictCount: plan.protectedPresetConflictCount, goal: plan.longTermGoal, budget: impact.budget, affected: affected.length,
     actualPercent: impact.actualPercent, required: plan.requiredRelease, cleaned: plan.finalNewDiscardCount,
-    free: plan.capacityProjection?.after.freeSlots, reached: plan.desiredFreeSlotsReached,
+    free: plan.capacityProjection?.after.freeSlots, reached: plan.desiredFreeSlotsReached, forecast: plan.capacityForecast,
     D: plan.discardGroupCount, E: plan.rescueGroupCount, elapsedMs: Math.round(performance.now() - started) }));
 }

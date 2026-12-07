@@ -1,4 +1,5 @@
 import { canonicalYuhunName, STAT_LABELS } from "./mappings.js";
+import { futureValueDiscardGuard, type FutureValueProtection } from "./future-value-protection.js";
 import { compileFilterCriteria } from "./matcher.js";
 import { MAX_FILTER_GROUPS } from "./rules.js";
 import type { FilterCriteria, IntrinsicStatId, StatId, SubStatCount, YuhunFilterDraftGroup } from "./types.js";
@@ -21,6 +22,19 @@ export interface PriorityPlanInput {
   readonly tiers: readonly ReadonlySet<string>[];
 }
 
+export interface FutureCleanupEvidence {
+  readonly historicalIds: ReadonlySet<string>;
+  readonly historicalDiscardIds: ReadonlySet<string>;
+  readonly protectedDrops: readonly YyxYuhun[];
+  readonly includeHistoricalOnly?: boolean;
+}
+
+export interface FutureRuleSafety {
+  readonly protection: FutureValueProtection;
+  readonly presetDiscard: readonly FilterCriteria[];
+  readonly presetRescue: readonly FilterCriteria[];
+}
+
 interface Selection {
   readonly rules: readonly Rule[];
   readonly matches: bigint;
@@ -30,6 +44,7 @@ interface Selection {
 interface Solution {
   readonly discard: Selection;
   readonly rescue: Selection;
+  readonly alternatives: readonly Rule[];
 }
 
 function popcount(value: number): number {
@@ -180,8 +195,82 @@ function prefer(a: Solution, b: Solution, quota: number): Solution {
   return groupCount(a) <= groupCount(b) ? a : b;
 }
 
-/** Bounded snapshot-only search; every atomic condition uses the preview matcher. */
-export function optimizeDecisionRules(items: readonly YyxYuhun[], discardIds: ReadonlySet<string>, quota: number, impactIds: ReadonlySet<string> = new Set(), impactBudget = 0, priority?: PriorityPlanInput, limits = { discard: MAX_FILTER_GROUPS, rescue: MAX_FILTER_GROUPS }): {
+function dropShape(item: YyxYuhun): string {
+  return JSON.stringify([
+    canonicalYuhunName(item.name), item.position, item.mainStat,
+    Object.keys(item.subStats).sort(), Object.keys(item.intrinsicStats).sort()
+  ]);
+}
+
+function preferRepeatableDiscardRules(
+  solution: Solution, targets: bigint, protectedItems: bigint, safeHistory: bigint,
+  protectedReplays: bigint, protectedDrops: readonly YyxYuhun[], guard?: (criteria: FilterCriteria) => boolean
+): readonly Rule[] {
+  const rules = [...solution.discard.rules];
+  const rescue = solution.rescue.matches;
+  const reachableHistory = safeHistory & ~rescue;
+  if (!(reachableHistory & ~solution.discard.matches)) return rules;
+
+  const rescuePredicates = solution.rescue.rules.map(rule => compileFilterCriteria(rule.criteria));
+  const lockedDrops = protectedDrops.filter(item => !rescuePredicates.some(matches => matches(item)));
+  const lockedMasks = new Map<Rule, bigint>();
+  const matchesLocked = (rule: Rule) => {
+    if (!lockedDrops.length) return 0n;
+    const cached = lockedMasks.get(rule);
+    if (cached !== undefined) return cached;
+    const matches = compileFilterCriteria(rule.criteria);
+    let mask = 0n;
+    for (let start = Math.floor((lockedDrops.length - 1) / 32) * 32; start >= 0; start -= 32) {
+      let word = 0;
+      for (let i = start; i < Math.min(start + 32, lockedDrops.length); i++) {
+        if (matches(lockedDrops[i]!)) word |= 1 << (i - start);
+      }
+      mask = (mask << 32n) | BigInt(word >>> 0);
+    }
+    lockedMasks.set(rule, mask);
+    return mask;
+  };
+  const suffixMatches = Array<bigint>(rules.length + 1).fill(0n);
+  const suffixLocked = Array<bigint>(rules.length + 1).fill(0n);
+  for (let index = rules.length - 1; index >= 0; index--) {
+    suffixMatches[index] = suffixMatches[index + 1]! | rules[index]!.matches;
+    suffixLocked[index] = suffixLocked[index + 1]! | matchesLocked(rules[index]!);
+  }
+  let prefixMatches = 0n, prefixLocked = 0n;
+  for (const [index, original] of rules.entries()) {
+    const outsideOthers = ~(prefixMatches | suffixMatches[index + 1]! | rescue);
+    const additionalHistory = reachableHistory & outsideOthers;
+    const novelHistory = additionalHistory & ~original.matches;
+    if (novelHistory) {
+      const requiredTargetCount = bitCount(original.matches & targets & outsideOthers);
+      // Keep every ineligible/currently retained disposition and every
+      // unauthorised forecast hit exactly as before, including affected items.
+      const fixedDisposition = (protectedItems | protectedReplays) & outsideOthers;
+      const requiredMatches = original.matches & fixedDisposition;
+      const outsideLocked = ~(prefixLocked | suffixLocked[index + 1]!);
+      const requiredLocked = matchesLocked(original) & outsideLocked;
+      let bestHistoryCount = bitCount(original.matches & additionalHistory);
+      for (const candidate of solution.alternatives) {
+        if (!(candidate.matches & novelHistory) || (candidate.matches & fixedDisposition) !== requiredMatches) continue;
+        const historyCount = bitCount(candidate.matches & additionalHistory);
+        if (historyCount <= bestHistoryCount || bitCount(candidate.matches & targets & outsideOthers) !== requiredTargetCount) continue;
+        if ((matchesLocked(candidate) & outsideLocked) !== requiredLocked || (guard !== undefined && !guard(candidate.criteria))) continue;
+        rules[index] = candidate;
+        bestHistoryCount = historyCount;
+      }
+    }
+    prefixMatches |= rules[index]!.matches;
+    prefixLocked |= matchesLocked(rules[index]!);
+  }
+  return rules;
+}
+
+/** Bounded current-inventory search with optional ranking by approved drop evidence. */
+export function optimizeDecisionRules(
+  items: readonly YyxYuhun[], discardIds: ReadonlySet<string>, quota: number,
+  impactIds: ReadonlySet<string> = new Set(), impactBudget = 0, priority?: PriorityPlanInput,
+  limits = { discard: MAX_FILTER_GROUPS, rescue: MAX_FILTER_GROUPS }, future?: FutureCleanupEvidence, safety?: FutureRuleSafety
+): {
   discard: YuhunFilterDraftGroup[];
   rescue: YuhunFilterDraftGroup[];
   cellCount: number;
@@ -189,9 +278,25 @@ export function optimizeDecisionRules(items: readonly YyxYuhun[], discardIds: Re
 } {
   const selectDiscard = (candidates: readonly Rule[], wanted: bigint) => selectRules(candidates, wanted, quota, limits.discard);
   const selectRescue = (candidates: readonly Rule[], wanted: bigint) => selectRules(candidates, wanted, Infinity, limits.rescue);
+  const rescueGuards = new Map<string, (criteria: FilterCriteria) => boolean>();
+  const guardFor = (rules: readonly Rule[]) => {
+    if (safety === undefined) return undefined;
+    const key = JSON.stringify(rules.map(rule => rule.criteria));
+    const cached = rescueGuards.get(key);
+    if (cached !== undefined) return cached;
+    const guard = futureValueDiscardGuard(safety.protection, [...safety.presetRescue, ...rules.map(rule => rule.criteria)], safety.presetDiscard);
+    rescueGuards.set(key, guard);
+    return guard;
+  };
+  const defaultGuard = guardFor([]);
+  const retainFutureRescues = (discard: Selection, rescue: Selection, needed: bigint): Selection => {
+    const pruned = selectRescue(rescue.rules, needed);
+    const guard = guardFor(pruned.rules);
+    return guard === undefined || discard.rules.every(rule => guard(rule.criteria)) ? pruned : rescue;
+  };
   const domain = items.filter(item => !item.lock && item.star === 6 && item.level <= 2);
   const universe = (1n << BigInt(domain.length)) - 1n;
-  let targets = 0n, protectedItems = 0n, historical = 0n, soft = 0n;
+  let targets = 0n, protectedItems = 0n, historical = 0n, soft = 0n, safeHistory = 0n, protectedHistory = 0n;
   const atoms: Rule[] = [];
   const atomIds = new Map<string, number>();
   const seeds = new Map<string, { ids: number[]; members: bigint }>();
@@ -211,8 +316,13 @@ export function optimizeDecisionRules(items: readonly YyxYuhun[], discardIds: Re
   };
   for (let i = 0; i < domain.length; i++) {
     const item = domain[i]!, bit = 1n << BigInt(i);
-    if (item.garbage) historical |= bit;
-    else if (item.level === 0 && discardIds.has(item.id)) targets |= bit;
+    if (item.garbage) {
+      historical |= bit;
+      if (future?.historicalIds.has(item.id)) {
+        if (future.historicalDiscardIds.has(item.id)) safeHistory |= bit;
+        else protectedHistory |= bit;
+      }
+    } else if (item.level === 0 && discardIds.has(item.id)) targets |= bit;
     else {
       protectedItems |= bit;
       if (item.level === 0) {
@@ -250,7 +360,31 @@ export function optimizeDecisionRules(items: readonly YyxYuhun[], discardIds: Re
     return { criteria, matches, complexity: ids.length };
   };
   const orderedSeeds = [...seeds].sort(([a], [b]) => a.localeCompare(b));
-  const search = (wanted: bigint, forbidden: bigint, affected = 0n, budget = 0) => {
+  const groups = (rules: readonly Rule[], kind: "discard" | "rescue", historicalOnlyCount = 0): YuhunFilterDraftGroup[] => rules.map(({ criteria }, index) => ({
+    criteria,
+    name: `${kind === "discard" ? "D" : "E"}${String(MAX_FILTER_GROUPS - limits[kind] + index + 1).padStart(2, "0")}|${kind === "rescue" ? "保留" : index < rules.length - historicalOnlyCount ? "清理" : "历史"}`
+  }));
+  const historicalOnlyRules = (discard: readonly Rule[], rescue: readonly Rule[]): readonly Rule[] => {
+    const slots = limits.discard - discard.length;
+    if (!future?.includeHistoricalOnly || !safeHistory || slots <= 0) return [];
+    const covered = [...discard, ...rescue].reduce((mask, entry) => mask | entry.matches, 0n);
+    const wanted = safeHistory & ~covered;
+    if (!wanted) return [];
+    const guard = guardFor(rescue);
+    const candidates: Rule[] = [];
+    for (const [, seed] of orderedSeeds) {
+      const examples = seed.members & wanted;
+      if (!examples || (examples & (examples - 1n)) === 0n) continue;
+      const matches = intersect(seed.ids);
+      // Never generalize historical-only evidence or make a new D hit on
+      // a normal item, an unapproved old discard, or an existing preset.
+      if (matches & ~safeHistory) continue;
+      const candidate = rule(seed.ids, matches);
+      if (guard === undefined || guard(candidate.criteria)) candidates.push(candidate);
+    }
+    return selectRules(candidates, wanted, Infinity, slots).rules;
+  };
+  const search = (wanted: bigint, forbidden: bigint, affected = 0n, budget = 0, guard = defaultGuard as ReturnType<typeof guardFor> | null) => {
     const valid = (matches: bigint) => !(matches & forbidden) && (!affected || bitCount(matches & affected) <= budget);
     const exact = new Map<bigint, Rule>(), merged = new Map<bigint, Rule>();
     const add = (map: Map<bigint, Rule>, ids: readonly number[], matches: bigint) => {
@@ -261,6 +395,7 @@ export function optimizeDecisionRules(items: readonly YyxYuhun[], discardIds: Re
       if (!(seed.members & wanted)) continue;
       const initial = intersect(seed.ids);
       if (!valid(initial)) continue;
+      if (guard && !guard(rule(seed.ids, initial).criteria)) continue;
       add(exact, seed.ids, initial);
       add(merged, seed.ids, initial);
       // Opposite elimination orders retain different useful generalizations.
@@ -270,6 +405,7 @@ export function optimizeDecisionRules(items: readonly YyxYuhun[], discardIds: Re
         for (const removed of order) {
           const next = ids.filter(id => id !== removed), widened = intersect(next);
           if (!valid(widened)) continue;
+          if (guard && !guard(rule(next, widened).criteria)) continue;
           ids = next;
           matches = widened;
           if (affected) add(merged, ids, matches);
@@ -278,6 +414,7 @@ export function optimizeDecisionRules(items: readonly YyxYuhun[], discardIds: Re
       }
     }
     const addRule = (candidate: Rule) => {
+      if (guard && !guard(candidate.criteria)) return;
       const previous = merged.get(candidate.matches);
       if (!previous || previous.complexity > candidate.complexity) merged.set(candidate.matches, candidate);
     };
@@ -286,7 +423,10 @@ export function optimizeDecisionRules(items: readonly YyxYuhun[], discardIds: Re
     return { exact: [...exact.values()], merged: [...merged.values()] };
   };
   const empty: Selection = { rules: [], matches: 0n, count: 0 };
-  if ((!targets && !releaseTiers.some(Boolean)) || quota === 0 || limits.discard === 0) return { discard: [], rescue: [], cellCount: seeds.size, activeTierCount: 0 };
+  if ((!targets && !releaseTiers.some(Boolean)) || quota === 0 || limits.discard === 0) {
+    const only = historicalOnlyRules([], []);
+    return { discard: groups(only, "discard", only.length), rescue: [], cellCount: seeds.size, activeTierCount: 0 };
+  }
   const originalTargets = targets, originalProtected = protectedItems;
   const safe = search(targets, protectedItems);
   // A target indistinguishable from a retained item cannot be discarded by
@@ -294,21 +434,22 @@ export function optimizeDecisionRules(items: readonly YyxYuhun[], discardIds: Re
   const separable = safe.exact.reduce((mask, rule) => mask | rule.matches, 0n) & targets;
   protectedItems |= targets & ~separable;
   targets = separable;
+  const alternatives = future === undefined ? [] : [...safe.exact, ...safe.merged];
   let best = prefer(
-    { discard: selectDiscard(safe.exact, targets), rescue: empty },
-    { discard: selectDiscard(safe.merged, targets), rescue: empty },
+    { discard: selectDiscard(safe.exact, targets), rescue: empty, alternatives },
+    { discard: selectDiscard(safe.merged, targets), rescue: empty, alternatives },
     quota
   );
   if (best.discard.count < quota && (targets & ~best.discard.matches) !== 0n && protectedItems) {
     // E cannot match a target or any previous discard. D may then expand only
     // into the retained region covered by those independently safe E rules.
-    const rescue = selectRescue(search(protectedItems, targets | historical).merged, protectedItems);
+    const rescue = selectRescue(search(protectedItems, targets | historical, 0n, 0, null).merged, protectedItems);
     if (rescue.matches) {
-      const expanded = search(targets, protectedItems & ~rescue.matches);
+      const expanded = search(targets, protectedItems & ~rescue.matches, 0n, 0, guardFor(rescue.rules));
       const discard = selectDiscard(expanded.merged, targets);
       const needed = discard.matches & protectedItems;
-      const prunedRescue = selectRescue(rescue.rules, needed);
-      if ((needed & ~prunedRescue.matches) === 0n) best = prefer(best, { discard, rescue: prunedRescue }, quota);
+      const prunedRescue = retainFutureRescues(discard, rescue, needed);
+      if ((needed & ~prunedRescue.matches) === 0n) best = prefer(best, { discard, rescue: prunedRescue, alternatives: expanded.merged }, quota);
     }
   }
   if (priority === undefined && best.discard.count < quota && impactBudget > 0 && soft) {
@@ -316,7 +457,7 @@ export function optimizeDecisionRules(items: readonly YyxYuhun[], discardIds: Re
     // restores historical discards. Previously inseparable target classes
     // rescued by the zero-impact solution are excluded from release counts.
     const hard = originalProtected & ~soft;
-    const rescue = selectRescue(search(originalProtected, originalTargets | historical).merged, originalProtected);
+    const rescue = selectRescue(search(originalProtected, originalTargets | historical, 0n, 0, null).merged, originalProtected);
     const loss = (solution: Solution) => bitCount(solution.discard.matches & ~solution.rescue.matches & soft);
     const consider = (candidate: Solution) => {
       const reached = candidate.discard.count >= quota, bestReached = best.discard.count >= quota;
@@ -328,17 +469,19 @@ export function optimizeDecisionRules(items: readonly YyxYuhun[], discardIds: Re
     for (const protection of protections.values()) {
       const affected = soft & ~protection.matches;
       const releasableTargets = originalTargets & ~protection.matches;
+      const guard = guardFor(protection.rules);
       const candidatesByMask = new Map<bigint, Rule>();
       // Preserve the zero-impact generalizations too: relaxed elimination can
       // take a different path and otherwise lose these efficient safe rules.
       for (const candidate of [
-        ...search(releasableTargets, originalProtected & ~protection.matches).merged,
-        ...search(releasableTargets, hard & ~protection.matches, affected, impactBudget).merged
+        ...search(releasableTargets, originalProtected & ~protection.matches, 0n, 0, guard).merged,
+        ...search(releasableTargets, hard & ~protection.matches, affected, impactBudget, guard).merged
       ]) {
         const previous = candidatesByMask.get(candidate.matches);
         if (!previous || previous.complexity > candidate.complexity) candidatesByMask.set(candidate.matches, candidate);
       }
-      const candidates = prepareBudgetCandidates([...candidatesByMask.values()], releasableTargets, affected);
+      const alternatives = [...candidatesByMask.values()];
+      const candidates = prepareBudgetCandidates(alternatives, releasableTargets, affected);
       for (const penalty of [0, 0.1, 0.5, 2]) {
         const trials = new Map<number, Solution>();
         const trial = (budget: number): Solution => {
@@ -346,8 +489,10 @@ export function optimizeDecisionRules(items: readonly YyxYuhun[], discardIds: Re
           if (previous) return previous;
           const discard = selectWithBudget(candidates, budget, quota, penalty, limits.discard);
           const needed = discard.matches & protection.matches & (originalProtected | originalTargets);
-          const pruned = selectRescue(protection.rules, needed);
-          const candidate = (needed & ~pruned.matches) === 0n ? { discard, rescue: pruned } : { discard: empty, rescue: empty };
+          const pruned = retainFutureRescues(discard, protection, needed);
+          const candidate = (needed & ~pruned.matches) === 0n
+            ? { discard, rescue: pruned, alternatives }
+            : { discard: empty, rescue: empty, alternatives: [] };
           trials.set(budget, candidate);
           consider(candidate);
           return candidate;
@@ -376,7 +521,7 @@ export function optimizeDecisionRules(items: readonly YyxYuhun[], discardIds: Re
     activeTierCount = index + 1;
     const allowed = weakerTiers | activeTier;
     const hard = originalProtected & ~allowed;
-    const rescue = selectRescue(search(hard, originalTargets | allowed | historical).merged, hard);
+    const rescue = selectRescue(search(hard, originalTargets | allowed | historical, 0n, 0, null).merged, hard);
     const losses = (solution: Solution, tier: bigint) => bitCount(solution.discard.matches & ~solution.rescue.matches & tier);
     const consider = (candidate: Solution) => {
       const reached = candidate.discard.count >= quota;
@@ -400,7 +545,7 @@ export function optimizeDecisionRules(items: readonly YyxYuhun[], discardIds: Re
       const activeAffected = affected & activeTier;
       const maxTierBudget = Math.min(impactBudget, bitCount(activeAffected));
       const free = originalTargets & ~protection.matches;
-      const candidates = search(free | affected, hard & ~protection.matches, affected, impactBudget).merged;
+      const candidates = search(free | affected, hard & ~protection.matches, affected, impactBudget, guardFor(protection.rules)).merged;
       const prepared = prepareBudgetCandidates(candidates, free, affected, activeAffected);
       for (const penalty of [0, 0.5, 2, 8]) {
         let lower = 0, upper = maxTierBudget;
@@ -408,9 +553,9 @@ export function optimizeDecisionRules(items: readonly YyxYuhun[], discardIds: Re
         for (let trial = 0; lower <= upper && trial < 9; trial++) {
           const discard = selectWithBudget(prepared, impactBudget, quota, penalty, limits.discard, tierBudget);
           const needed = discard.matches & protection.matches & (originalProtected | originalTargets);
-          const pruned = selectRescue(protection.rules, needed);
+          const pruned = retainFutureRescues(discard, protection, needed);
           if ((needed & ~pruned.matches) !== 0n) break;
-          const candidate = { discard, rescue: pruned };
+          const candidate = { discard, rescue: pruned, alternatives: candidates };
           consider(candidate);
           if (discard.count >= quota) upper = losses(candidate, activeTier) - 1;
           else lower = tierBudget + 1;
@@ -420,12 +565,20 @@ export function optimizeDecisionRules(items: readonly YyxYuhun[], discardIds: Re
     }
     weakerTiers = allowed;
   }
-  const groups = (rules: readonly Rule[], kind: "discard" | "rescue"): YuhunFilterDraftGroup[] => rules.map(({ criteria }, index) => ({
-    criteria,
-    name: `${kind === "discard" ? "D" : "E"}${String(MAX_FILTER_GROUPS - limits[kind] + index + 1).padStart(2, "0")}|${kind === "discard" ? "清理" : "保留"}`
-  }));
+  let discard = best.discard.rules;
+  if (future && discard.length && (safeHistory & ~(best.discard.matches | best.rescue.matches))) {
+    // Supplemental rules share a single star and level band, so a locked
+    // replay with an equivalent filter shape can reuse an existing mask bit.
+    const unrepresented = new Map(future.protectedDrops.map(item => [dropShape(item), item]));
+    let protectedReplays = protectedHistory;
+    for (let i = 0; i < domain.length && unrepresented.size; i++) {
+      if (unrepresented.delete(dropShape(domain[i]!))) protectedReplays |= 1n << BigInt(i);
+    }
+    discard = preferRepeatableDiscardRules(best, originalTargets, originalProtected, safeHistory, protectedReplays, [...unrepresented.values()], guardFor(best.rescue.rules));
+  }
+  const only = historicalOnlyRules(discard, best.rescue.rules);
   return {
-    discard: groups(best.discard.rules, "discard"),
+    discard: groups([...discard, ...only], "discard", only.length),
     rescue: groups(best.rescue.rules, "rescue"),
     cellCount: seeds.size,
     activeTierCount

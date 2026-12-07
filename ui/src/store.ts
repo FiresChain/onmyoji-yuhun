@@ -27,6 +27,7 @@ import type {
   TeamCodeInspectionDTO,
   YuhunDecisionFacetsDTO,
   YuhunDecisionRowDTO,
+  YuhunFilterShare,
   WorkflowErrorDTO
 } from "../../src/browser.js";
 import {
@@ -112,6 +113,20 @@ export interface ImportedTeamTarget {
   readonly builtIn?: boolean;
   readonly locked?: boolean;
 }
+
+interface DecodedPlanCode {
+  readonly yuhunCode: string;
+  readonly share: YuhunFilterShare;
+  readonly header: string;
+  readonly groups: readonly { readonly name: string; readonly criteria: FilterCriteria }[];
+}
+
+interface DecodedPlanPair {
+  readonly discard: DecodedPlanCode | null;
+  readonly rescue: DecodedPlanCode | null;
+}
+
+class PlanCodeValidationError extends Error {}
 
 export type TeamCalculationRunStatus = "pending" | "running" | "completed" | "error";
 
@@ -296,6 +311,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   const comparisonBaseId = ref("");
   const comparisonNextId = ref("");
   let planLibraryLoadPromise: Promise<void> | null = null;
+  let lastDecodedPlan: { key: string; result: Promise<DecodedPlanPair> } | undefined;
   const simulation = ref<SimulationSummaryDTO | null>(null);
   const checklist = ref<ImportChecklistDTO | null>(null);
   const mobileHandoff = ref<MobileHandoffV1 | null>(null);
@@ -322,6 +338,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   let warningTickAt: number | null = null;
   let warningWasVisible = false;
   let notificationFromInbox = false;
+  const previousLongTerm = shallowRef<WorkbenchSessionV1["previousLongTerm"]>();
   const desiredFreeSlotsPreference = ref(DEFAULT_DESIRED_FREE_SLOTS);
   const retainedImpactPercent = ref(0);
   const retainedImpactLimit = computed(() => retainedImpactBudget(analysis.value?.impactEligibleCount ?? 0, retainedImpactPercent.value));
@@ -838,6 +855,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       teamCalculationProgress: teamCalculationProgress.value,
       teamCalculationPaused: teamCalculationPaused.value || busy.value === "正在计算阵容御魂搭配" || busy.value === "计算已暂停",
       teamCalculationOptions: lastTeamCalculationOptions,
+      previousLongTerm: previousLongTerm.value,
       plan: plan.value,
       simulation: simulation.value,
       checklist: checklist.value,
@@ -877,7 +895,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
   }
 
   watch(
-    [snapshot, templateIds, riskTier, defaultDisposition, desiredFreeSlotsPreference, retentionStrategies, retainedImpactPercent, budgetPerTenThousand, staticPolicy, existingFilterCode, teamTargets, presetRules, inventory, analysis, decisions, yuhunDecisions, teamCalculations, teamCalculationProgress, teamCalculationPaused, plan, simulation, checklist, actuals, gateState, targetViewState],
+    [snapshot, previousLongTerm, templateIds, riskTier, defaultDisposition, desiredFreeSlotsPreference, retentionStrategies, retainedImpactPercent, budgetPerTenThousand, staticPolicy, existingFilterCode, teamTargets, presetRules, inventory, analysis, decisions, yuhunDecisions, teamCalculations, teamCalculationProgress, teamCalculationPaused, plan, simulation, checklist, actuals, gateState, targetViewState],
     scheduleSessionPersist,
     { deep: true }
   );
@@ -891,8 +909,16 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       rawSnapshotBuffer = persistedBuffer;
       snapshotNeedsPersist = true;
       snapshot.value = imported;
-      desiredFreeSlotsPreference.value = DEFAULT_DESIRED_FREE_SLOTS;
-      retainedImpactPercent.value = 0;
+      if (!imported.continuesAccount) {
+        previousLongTerm.value = undefined;
+        desiredFreeSlotsPreference.value = DEFAULT_DESIRED_FREE_SLOTS;
+        retainedImpactPercent.value = 0;
+      }
+      analysisGeneration++;
+      teamCalculationGeneration++;
+      decisions.value = null;
+      actuals.value = {};
+      mobileHandoff.value = null;
       teamCalculations.value = [];
       teamCalculationProgress.value = {};
       teamCalculationPaused.value = false;
@@ -938,6 +964,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       rawSnapshotBuffer = stored.snapshotBuffer.slice(0);
       snapshotNeedsPersist = false;
       snapshot.value = restoredSnapshot;
+      previousLongTerm.value = stored.session.previousLongTerm;
       templateIds.value = stored.session.settings.templateIds.filter((id): id is "zhaocai-speed" | "scattered-speed" => id === "zhaocai-speed" || id === "scattered-speed");
       riskTier.value = stored.session.settings.riskTier;
       defaultDisposition.value = stored.session.settings.defaultDisposition ?? "discard";
@@ -1017,7 +1044,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       // Reuse gates only for append-only plans generated with the current strategies and impact limit.
       const savedPlan = stored.session.plan;
       const impact = savedPlan?.retentionImpact;
-      plan.value = sameStrategies && savedPlan?.presetRulesPreserved === true && savedPlan.strategyRetention && impact
+      plan.value = sameStrategies && savedPlan?.protectedPresetConflictCount !== undefined && savedPlan?.presetRulesPreserved === true && savedPlan.strategyRetention && impact
         && impact.percent === retainedImpactPercent.value
         && impact.eligibleCount === analysis.value?.impactEligibleCount
         && impact.budget === retainedImpactLimit.value
@@ -1032,7 +1059,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       actuals.value = plan.value === null ? {} : { ...stored.session.actuals };
       gateState.value = plan.value === null
         ? await client.getGateState()
-        : { ...stored.session.gateState };
+        : { ...stored.session.gateState, retainedItemsProtected: savedPlan?.protectedPresetConflictCount === 0 && stored.session.gateState.retainedItemsProtected === true };
       targetViewState.value = stored.session.viewState === null || stored.session.viewState === undefined
         ? null
         : JSON.parse(JSON.stringify(stored.session.viewState)) as WorkbenchViewStateV1;
@@ -1104,18 +1131,42 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     return mutatePlanLibrary(() => addSavedPlan(input));
   }
 
+  function decodePlanPair(discardCode: string | null, rescueCode: string | null): Promise<DecodedPlanPair> {
+    const key = JSON.stringify([discardCode, rescueCode]);
+    if (lastDecodedPlan?.key === key) return lastDecodedPlan.result;
+    const read = async (yuhunCode: string | null, kind: "discard" | "enhance"): Promise<DecodedPlanCode | null> => {
+      if (yuhunCode === null) return null;
+      const share = await decodeYuhunCode(yuhunCode);
+      const header = normalizeYuhunUserId(share?.headerHex);
+      if (header === null) throw new PlanCodeValidationError("御魂码的用户 ID 无效");
+      if (share.planKind !== kind) throw new PlanCodeValidationError(kind === "discard" ? "弃置码类型不正确" : "捡回码类型不正确");
+      if (share.warnings.length > 0) throw new PlanCodeValidationError("御魂码存在不支持的条件");
+      if (share.groups.length === 0) throw new PlanCodeValidationError("御魂码不包含规则");
+      let criteria: ReturnType<typeof criteriaFromShare>;
+      try { criteria = criteriaFromShare(share, kind); }
+      catch { throw new PlanCodeValidationError("御魂码包含无效规则"); }
+      const groups = criteria.map((criteria, index) => ({ name: share.groups[index]!.name, criteria }));
+      return { yuhunCode, share, header, groups };
+    };
+    const result = Promise.all([read(discardCode, "discard"), read(rescueCode, "enhance")]).then(([discard, rescue]) => {
+      if (discard && rescue && discard.header !== rescue.header) throw new PlanCodeValidationError("弃置码与捡回码的用户 ID 不一致");
+      return { discard, rescue };
+    }).catch(reason => {
+      if (lastDecodedPlan?.result === result) lastDecodedPlan = undefined;
+      throw reason;
+    });
+    lastDecodedPlan = { key, result };
+    return result;
+  }
+
   async function importSavedPlan(input: { name: string; discardCode: string | null; rescueCode: string | null }, allowEmpty = false): Promise<SavedPlan> {
     const name = planName(input.name);
     const discardCode = normalizePlanCode(input.discardCode);
     const rescueCode = normalizePlanCode(input.rescueCode);
     if (!allowEmpty && !discardCode && !rescueCode) throw new Error("请至少填写一个御魂码");
     return mutatePlanLibrary(async () => {
-      const [discard, rescue] = await Promise.all([
-        discardCode === null ? null : decodeYuhunCode(discardCode),
-        rescueCode === null ? null : decodeYuhunCode(rescueCode)
-      ]);
-      if (discard && rescue && discard.headerHex.toLowerCase() !== rescue.headerHex.toLowerCase()) throw new Error("弃置码与捡回码的用户 ID 不一致");
-      const criteria = { discard: discard ? criteriaFromShare(discard, "discard") : [], rescue: rescue ? criteriaFromShare(rescue, "enhance") : [] };
+      const { discard, rescue } = await decodePlanPair(discardCode, rescueCode);
+      const criteria = { discard: discard?.groups.map(group => group.criteria) ?? [], rescue: rescue?.groups.map(group => group.criteria) ?? [] };
       return addSavedPlan({ name, source: "imported", snapshotSha256: null, discardCode, rescueCode, criteria });
     });
   }
@@ -1921,6 +1972,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       saveYuhunUserId(id);
       if (yuhunUserId.value !== id) {
         yuhunUserId.value = id;
+        previousLongTerm.value = undefined;
         invalidateGeneratedPlan();
         await persistSessionNow();
       }
@@ -1954,22 +2006,85 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     notice.value = "当前策略版本已人工确认；再次修改会自动失效";
   }
 
-  async function generatePlan(): Promise<void> {
+  async function generatePlan(plannedDrops?: number, longTermReserve?: number, maximumRetainedPer100?: number, savedPlanId?: string): Promise<void> {
     const generation = analysisGeneration;
     const userId = yuhunUserId.value;
+    const selectedPlanId = plannedDrops ? savedPlanId : undefined;
+    const automatic = plannedDrops && !selectedPlanId && previousLongTerm.value?.settingsUserId === userId ? previousLongTerm.value : undefined;
+    type PreviousCodes = Pick<NonNullable<WorkbenchSessionV1["previousLongTerm"]>, "groups" | "presetCounts" | "discardCode" | "rescueCode">;
+    let previous: PreviousCodes | undefined = automatic;
+    let selectedCodes: DecodedPlanPair | undefined;
+    let selectionIssue: string | undefined;
     begin("正在生成并预演 D/E");
     plan.value = null;
     gateState.value = {};
     try {
+      const calculatedTeams = new Set(teamCalculations.value.filter(report => report.successfulCount > 0).map(report => report.id));
+      const missingTeams = automatic?.teamIds.filter(id => enabledTeamTargets.value.some(target => target.id === id) && !calculatedTeams.has(id));
+      if (missingTeams?.length) throw new Error(`上次长期方案使用的 ${missingTeams.length} 个已启用阵容还没有本次搭配结果，请先计算阵容再复核双码`);
+      const rules = analysisRules();
+      const presetCounts = [rules.filter(rule => rule.pool === "discard").length, rules.filter(rule => rule.pool === "enhance").length] as const;
+      if (selectedPlanId) {
+        try { await loadPlanLibrary(); }
+        catch { throw new Error("暂时无法读取方案库，请重试或改选自动"); }
+        if (generation !== analysisGeneration || userId !== yuhunUserId.value) return;
+        const saved = savedPlans.value.find(entry => entry.id === selectedPlanId);
+        if (!saved?.discardCode && !saved?.rescueCode) selectionIssue = "所选方案没有可复核的御魂码";
+        else {
+          try {
+            const decoded = await decodePlanPair(saved.discardCode, saved.rescueCode);
+            if (userId !== null && (decoded.discard ?? decoded.rescue)?.header !== userId) selectionIssue = "所选方案的用户 ID 与设置不一致";
+            else {
+              selectedCodes = decoded;
+              previous = { discardCode: saved.discardCode, rescueCode: saved.rescueCode, presetCounts,
+                groups: { discard: decoded.discard?.groups ?? [], rescue: decoded.rescue?.groups ?? [] } };
+            }
+          } catch (reason) {
+            if (reason instanceof PlanCodeValidationError) selectionIssue = reason.message;
+            else if (reason instanceof Error && /429|请求过于频繁/.test(reason.message)) throw new Error("解码服务请求过于频繁，请稍后重试或改选自动");
+            else throw new Error("暂时无法解码所选方案，请检查网络后重试或改选自动");
+          }
+        }
+      }
+      if (generation !== analysisGeneration || userId !== yuhunUserId.value) return;
       const generated: GeneratedPlanDTO = await client.generatePlan({
         staticPolicy: staticPolicy.value,
         desiredFreeSlots: desiredFreeSlots.value,
-        retainedImpactPercent: retainedImpactPercent.value
+        retainedImpactPercent: retainedImpactPercent.value,
+        ...(plannedDrops === undefined ? {} : { plannedDrops, longTermReserve: longTermReserve ?? Math.max(1, desiredFreeSlots.value) }),
+        ...(maximumRetainedPer100 === undefined ? {} : { maximumRetainedPer100 }),
+        ...(previous ? { previousGroups: previous.groups, previousPresetCounts: previous.presetCounts } : {})
       });
+      const [nextChecklist, nextGateState] = await Promise.all([client.buildImportChecklist(), client.getGateState()]);
+      if (generation !== analysisGeneration || userId !== yuhunUserId.value) return;
+      const goal = generated.summary.longTermGoal;
+      const summary = selectionIssue && goal ? { ...generated.summary, longTermGoal: { ...goal, previousPlan: "replaced" as const } } : generated.summary;
+      if (Object.values(nextGateState).some(passed => !passed)) {
+        const discard = generated.discardDraft && filterShareFromDraft(generated.discardDraft);
+        const rescue = generated.rescueDraft && filterShareFromDraft(generated.rescueDraft);
+        plan.value = { ...summary, groups: summary.groups.map(group => {
+          const criteria = (group.code === "D" ? discard : rescue)?.groups[group.index]?.criteria;
+          return { ...group, ...(criteria ? { criteria } : {}) };
+        }) };
+        checklist.value = nextChecklist;
+        simulation.value = null;
+        actuals.value = {};
+        gateState.value = nextGateState;
+        notice.value = "本次仅提供规则预演，请处理保护冲突或检查策略设置。";
+        await persistSessionNow();
+        return;
+      }
       const encode = (draft: NonNullable<GeneratedPlanDTO["discardDraft"]>) => encodeYuhunDraft({ planKind: draft.planKind, groups: draft.groups, ...(userId === null ? {} : { id: userId }) });
+      const reuse = goal?.previousPlan === "reused";
+      const original = reuse ? selectedCodes ?? await decodePlanPair(previous?.discardCode ?? null, previous?.rescueCode ?? null) : undefined;
+      const verify = async (draft: GeneratedPlanDTO["discardDraft"], code: DecodedPlanCode | null | undefined) => {
+        if (!draft) return null;
+        if (!reuse) return encode(draft);
+        if (!code) throw new Error("复核方案缺少码文，请重新生成");
+        return code;
+      };
       const [discard, rescue] = await Promise.all([
-        generated.discardDraft === null ? Promise.resolve(null) : encode(generated.discardDraft),
-        generated.rescueDraft === null ? Promise.resolve(null) : encode(generated.rescueDraft)
+        verify(generated.discardDraft, original?.discard), verify(generated.rescueDraft, original?.rescue)
       ]);
       const invalid = [discard, rescue].find((entry) => entry !== null && entry.share.warnings.length > 0);
       if (invalid !== undefined) throw new Error("服务生成的御魂码包含无法忽略的解析警告");
@@ -1987,11 +2102,10 @@ export const useWorkbenchStore = defineStore("workbench", () => {
         const canonical = (share: typeof decoded) => filterShareFromDraft({ headerHex: share.headerHex, planKind: share.planKind === "discard" ? "discard" : "enhance", groups: share.groups.map(group => ({ name: group.name, criteria: group.criteria })) });
         if (decoded.warnings.length || decoded.planKind !== expected.planKind || JSON.stringify(canonical(decoded)) !== JSON.stringify(expected)) throw new Error("编码往返不一致，不能使用本次双码");
       }
-      const [nextChecklist, nextGateState] = await Promise.all([client.buildImportChecklist(), client.getGateState()]);
       if (generation !== analysisGeneration || userId !== yuhunUserId.value) return;
       plan.value = {
-        ...generated.summary,
-        groups: generated.summary.groups.map(group => {
+        ...summary,
+        groups: summary.groups.map(group => {
           const criteria = (group.code === "D" ? discard : rescue)?.share.groups[group.index]?.criteria;
           return { ...group, ...(criteria ? { criteria } : {}) };
         }),
@@ -2002,7 +2116,17 @@ export const useWorkbenchStore = defineStore("workbench", () => {
       simulation.value = null;
       actuals.value = {};
       gateState.value = nextGateState;
-      notice.value = "双码已完成验证，请按预演数量在游戏中核对";
+      if (goal && copyAllowed.value) {
+        const named = (draft: GeneratedPlanDTO["discardDraft"]) => draft ? filterShareFromDraft(draft).groups.map(({ name, criteria }) => ({ name, criteria })) : [];
+        previousLongTerm.value = {
+          groups: { discard: named(generated.discardDraft), rescue: named(generated.rescueDraft) },
+          discardCode: plan.value.discardCode, rescueCode: plan.value.rescueCode,
+          presetCounts,
+          settingsUserId: userId, teamIds: [...calculatedTeams], horizon: goal.plannedDrops, reserve: goal.reserve,
+          ...(goal.maximumRetainedPer100 === undefined ? {} : { maximumRetainedPer100: goal.maximumRetainedPer100 })
+        };
+      }
+      notice.value = reuse ? "已用本次库存复核，可继续使用原码" : selectionIssue ? `${selectionIssue}，已改用本次生成的双码。` : "双码已完成验证，请按预演数量在游戏中核对";
       await persistSessionNow();
     } catch (reason) {
       fail(reason);
@@ -2331,6 +2455,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     targetCatalog.value = TARGET_CATALOG;
     staticPolicy.value = { ...DEFAULT_POLICY };
     defaultDisposition.value = "discard";
+    previousLongTerm.value = undefined;
     desiredFreeSlotsPreference.value = DEFAULT_DESIRED_FREE_SLOTS;
     retentionStrategies.value = defaultRetentionStrategies();
     retainedImpactPercent.value = 0;
@@ -2362,7 +2487,7 @@ export const useWorkbenchStore = defineStore("workbench", () => {
     savePresetRule, setPresetRuleEnabled, setPresetRulePoolEnabled, removePresetRule, applyBuiltinPreset, setRetentionStrategies,
     invalidatePolicy, confirmPolicy, setTeamCalculationResourceProfile, setCustomTeamCalculationWorkerCount, setTeamCalculationSchedulerDebugEnabled, clearTeamCalculationSchedulerDebugLog,
     defaultDisposition, setDefaultDisposition, yuhunUserId, importYuhunUserId, desiredFreeSlots, desiredFreeSlotsMaximum, requiredReleaseForTarget, retainedImpactPercent, retainedImpactLimit, setRetainedImpactPercent, setDesiredFreeSlots, setRiskTier, setTargetViewState, setTemplateIds, invalidateHeader,
-    generatePlan, runSimulation, cancelSimulation, copyCode, downloadCode, saveLocal, loadLocal, exportProject, exportSceneData, importSceneData, exportHandoff,
+    previousLongTerm, generatePlan, runSimulation, cancelSimulation, copyCode, downloadCode, saveLocal, loadLocal, exportProject, exportSceneData, importSceneData, exportHandoff,
     importHandoff, exportDecisionsCsv, exportReconciliationCsv, clearSession, deleteProject, clearPerformanceRecords, loadPublishedTeamTargets
   };
 });

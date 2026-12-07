@@ -136,6 +136,17 @@ export interface WorkbenchSessionV1 {
     readonly sceneIds?: readonly string[];
     readonly difficultyDecreaseCount?: "auto" | number;
   } | null;
+  readonly previousLongTerm?: {
+    readonly groups: NonNullable<import("../../src/workflow.js").GeneratePlanInput["previousGroups"]>;
+    readonly discardCode: string | null;
+    readonly rescueCode: string | null;
+    readonly settingsUserId: string | null;
+    readonly presetCounts: readonly [number, number];
+    readonly teamIds: readonly string[];
+    readonly horizon: number;
+    readonly reserve: number;
+    readonly maximumRetainedPer100?: number;
+  };
   readonly plan: PlanSummaryDTO | null;
   readonly simulation: SimulationSummaryDTO | null;
   readonly checklist: ImportChecklistDTO | null;

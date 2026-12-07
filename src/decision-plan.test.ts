@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildDecisionPlan } from "./decision-plan.js";
+import { buildDecisionPlan, DecisionPlanReuseError } from "./decision-plan.js";
+import { buildFutureValueProtection, validateFutureValueProtection } from "./future-value-protection.js";
 import { filterShareFromDraft, previewDualFilterShares, DEFAULT_STATIC_RETENTION_POLICY } from "./rules.js";
 import { YuhunWorkflow } from "./workflow.js";
 import { YUHUN_TYPES } from "./mappings.js";
 import { calculateCleanupQuota, maximumDesiredFreeSlots, normalizeDesiredFreeSlots } from "./capacity.js";
+import { buildCapacityDropProfile, forecastCapacity } from "./capacity-forecast.js";
 import { defaultRetentionStrategies } from "./retention-strategies.js";
 import { calculateTeamTargetBatch, type ManualShikigamiCalculationInput, type TeamCalculationPotentialEvidenceDTO, type TeamCalculationReportDTO } from "./team-calculation.js";
 import { buildYuhunDecisionRows, type AnalysisRuleInput } from "./yuhun-decision.js";
 import { createBuiltinPresetRules } from "./builtin-preset.js";
+import type { FilterCriteriaDraft } from "./types.js";
 import type { YyxYuhun } from "./yyx.js";
 
 const header = "00".repeat(16);
@@ -19,6 +22,7 @@ test("ID-only drafts preview the same suit conditions as the encoder", () => {
   assert.throws(() => share({ typeIds: [999] }), /未知御魂套装 ID/);
 });
 const item = (id: string, changes: Partial<YyxYuhun> = {}): YyxYuhun => ({ id, name: "招财猫", suitId: 300010, position: 2, level: 0, star: 6, mainStat: "speed", mainValue: 12, subStats: { speed: 2.4, crit: .03 }, intrinsicStats: {}, initialSubStats: { speed: 2.4, crit: .03 }, born: 0, lock: false, garbage: false, ...changes });
+const routineDrop = (id: string, changes: Partial<YyxYuhun> = {}) => item(id, { mainStat: "hpPercent", mainValue: .1, subStats: { attack: 20 }, initialSubStats: { attack: 20 }, ...changes });
 function run(items: YyxYuhun[], wanted: string[]) {
   const plan = buildDecisionPlan(items, new Set(wanted), header);
   assert.ok((plan.discardDraft?.groups.length ?? 0) <= 60);
@@ -164,8 +168,8 @@ test("a cleanup quota stops at whole safe rules without changing retained items"
 
 test("workflow separates target-dependent cache entries and reports unmet capacity", () => {
   const items = [
-    ...Array.from({ length: 100 }, (_, i) => item(`drop-a-${i}`)),
-    ...Array.from({ length: 101 }, (_, i) => item(`drop-b-${i}`, { name: "火灵", suitId: 300019 }))
+    ...Array.from({ length: 100 }, (_, i) => routineDrop(`drop-a-${i}`)),
+    ...Array.from({ length: 101 }, (_, i) => routineDrop(`drop-b-${i}`, { name: "火灵", suitId: 300019 }))
   ];
   const workflow = new YuhunWorkflow();
   Object.assign(workflow, { items: [...items, ...Array.from({ length: 5799 }, (_, i) => item(`locked-${i}`, { lock: true }))] });
@@ -267,7 +271,7 @@ test("workflow excludes enhancement matches from allowance, including overlappin
 });
 
 test("workflow validates and reports a nonzero allowance without weakening enhancement protection", () => {
-  const items = [...Array.from({ length: 101 }, (_, i) => item(`drop-${i}`)), item("soft"), item("enhance", { name: "火灵" }), ...Array.from({ length: 5897 }, (_, i) => item(`locked-${i}`, { lock: true }))];
+  const items = [...Array.from({ length: 101 }, (_, i) => routineDrop(`drop-${i}`)), routineDrop("soft"), item("enhance", { name: "火灵" }), ...Array.from({ length: 5897 }, (_, i) => item(`locked-${i}`, { lock: true }))];
   const workflow = new YuhunWorkflow();
   Object.assign(workflow, { items });
   const criteria = filterShareFromDraft({ headerHex: header, planKind: "enhance", groups: [{ name: "强化", criteria: { types: ["火灵"] } }] }).groups[0]!.criteria;
@@ -309,6 +313,217 @@ function rule(id: string, pool: AnalysisRuleInput["pool"], label: string, types:
   const criteria = filterShareFromDraft({ headerHex: header, planKind: pool, groups: [{ name: label, criteria: { types, levelRanges } }] }).groups[0]!.criteria;
   return { id, pool, label, criteria };
 }
+
+test("keeps roster pieces across both selection sources and identifies unchanged preset conflicts", () => {
+  const selected = routineDrop("selected", { name: "火灵" });
+  const reserved = routineDrop("reserved", { name: "针女" });
+  const potential = routineDrop("potential", { name: "地藏像" });
+  const trash = routineDrop("release", { name: "招财猫" });
+  const items = [selected, reserved, potential, trash];
+  const [report] = reports([evidence(potential.id, { requiresNewSubstat: true })]);
+  const teamReports = [{ ...report!, reservedYuhunIds: [reserved.id], entities: [{ ...report!.entities[0]!, pieces: [{
+    yuhunId: selected.id, position: selected.position, suit: selected.name, mainStat: selected.mainStat, mainStatLabel: "生命加成", level: selected.level, star: selected.star
+  }] }] }];
+  const d = rule("d", "discard", "预设弃置", [selected.name, reserved.name, potential.name]);
+  const e = rule("e", "enhance", "预设捞回", [reserved.name]);
+  const marked = new Set(items.map(entry => entry.id));
+  const settings = defaultRetentionStrategies();
+  const result = buildYuhunDecisionRows(items, [d, e], teamReports, "discard", settings);
+  assert.deepEqual(result.map(row => [row.teamSelected ?? false, row.disposition, row.reason]), [
+    [true, "retain", "阵容已选用"], [true, "retain", "阵容已选用"], [false, "discard", "弃置规则"], [false, "discard", "默认弃置"]
+  ]);
+  assert.deepEqual(result[1]?.matchedRuleNames, [e.label, d.label]);
+  const generate = (presetRules: AnalysisRuleInput[], retentionStrategies = settings) => buildDecisionPlan(
+    items, marked, header, 4, marked, 4, { tiers: [marked], presetRules }, undefined, { teamReports, retentionStrategies }
+  );
+  const noPreset = generate([]);
+  const preview = previewDualFilterShares({ items, discardShare: noPreset.discardDraft && filterShareFromDraft(noPreset.discardDraft), rescueShare: noPreset.rescueDraft && filterShareFromDraft(noPreset.rescueDraft) });
+  assert.deepEqual(preview.finalNewDiscardIds, [potential.id, trash.id]);
+  const conflict = generate([d, e]);
+  assert.deepEqual(conflict.discardDraft?.groups[0], { name: d.label, criteria: d.criteria });
+  assert.deepEqual(conflict.rescueDraft?.groups[0], { name: e.label, criteria: e.criteria });
+  assert.deepEqual(conflict.protectedPresetConflictIds, [selected.id, potential.id]);
+  assert.equal(conflict.protectedPresetSelectedConflictCount, 1);
+  assert.equal(conflict.protectedPresetUpgradeConflictCount, 1);
+  const disabled = settings.map(setting => ({ ...setting, enabled: setting.id !== "new-substat" }));
+  assert.deepEqual(generate([d, e], disabled).protectedPresetConflictIds, [selected.id]);
+});
+
+test("equipped pieces stay protected without a report, while preset D conflicts remain visible", () => {
+  const equipped = routineDrop("equipped", { name: "火灵", equipped: true });
+  const stock = [equipped, routineDrop("normal")];
+  const rows = buildYuhunDecisionRows(stock, [], [], "discard");
+  assert.equal(rows[0]?.equipped, true);
+  assert.equal(rows[0]?.disposition, "retain");
+  assert.equal(rows[0]?.reason, "式神已装备");
+  const possible = new Set(stock.map(item => item.id));
+  const generate = (presetRules: AnalysisRuleInput[]) => buildDecisionPlan(stock, possible, header, 2, possible, 2, { tiers: [possible], presetRules }, undefined, {});
+  const noPreset = generate([]);
+  const preview = previewDualFilterShares({ items: stock, discardShare: noPreset.discardDraft && filterShareFromDraft(noPreset.discardDraft), rescueShare: noPreset.rescueDraft && filterShareFromDraft(noPreset.rescueDraft) });
+  assert.deepEqual(preview.finalNewDiscardIds, ["normal"]);
+  assert.equal(noPreset.futureValueProtection?.equippedShapeCount, 1);
+  const d = rule("d", "discard", "旧弃置", [equipped.name]);
+  const e = rule("e", "enhance", "旧捞回", [equipped.name]);
+  const conflict = generate([d]);
+  assert.deepEqual(conflict.discardDraft?.groups[0], { name: d.label, criteria: d.criteria });
+  assert.equal(conflict.protectedPresetEquippedConflictCount, 1);
+  assert.deepEqual(conflict.protectedPresetConflictIds, [equipped.id]);
+  assert.deepEqual(conflict.futureValueProtection?.presetFutureRiskRuleNames, [d.label]);
+  assert.deepEqual(generate([d, e]).protectedPresetConflictIds, []);
+  assert.deepEqual(generate([d, e]).futureValueProtection?.presetFutureRiskRuleNames, []);
+});
+
+test("checks a higher same-shape starting roll against the real speed lineup and includes +1/+2", () => {
+  const references = [1, 2, 3, 4, 5, 6].map(position => item(`reference-${position}`, {
+    position, level: 15, subStats: position === 2 ? { speed: 17.5 } : position === 3 ? { speed: 17.5 } : { speed: 0 },
+    mainStat: position === 3 ? "defense" : "hpPercent", mainValue: position === 3 ? 104 : .55
+  }));
+  const weak = routineDrop("weak", { subStats: { speed: 2.4 } });
+  const level1 = item("level1", { position: 3, level: 1, mainStat: "defense", mainValue: 32, subStats: { speed: 3 } });
+  const level2 = { ...level1, id: "level2", level: 2 };
+  const trash = routineDrop("release", { subStats: { effectHit: .03, attack: 20, defense: 4, hp: 90 } });
+  const inventory = [...references, weak, level1, level2, trash];
+  const request: ManualShikigamiCalculationInput = {
+    entityIndex: 0, shikigamiId: 1, shikigamiName: "拉条", metricId: 7, suits: [], mainStats: { 2: ["hpPercent"] }, ranges: [],
+    sixStarOnly: true, maxLevelOnly: true, highestStat: null, scope: "all", excludeOccupied: false, targetScore: null
+  };
+  const hero = { id: 1, name: "拉条", panel: { attack: 2000, hp: 10000, defense: 500, speed: 180, crit: .1, critDamage: 1.5, effectHit: 0, effectResist: 0 } };
+  const calculate = (stock: readonly YyxYuhun[]) => calculateTeamTargetBatch([{ id: "t", label: "队伍", manualTargets: [request] }], stock, new Map([[hero.id, hero]]));
+  const teamReports = calculate(inventory);
+  const entity = teamReports[0]!.entities[0]!;
+  assert.equal(entity.score, 215);
+  assert.ok(!entity.potentialEvidence?.some(entry => entry.yuhunId === weak.id));
+  assert.deepEqual(entity.futurePotentialYuhunIds, [weak.id, level1.id, level2.id]);
+  const high = calculate([...references, { ...weak, subStats: { speed: 3 } }]);
+  assert.equal(high[0]?.entities[0]?.potentialEvidence?.find(entry => entry.yuhunId === weak.id)?.upperScore, 215.5);
+  const plan = buildDecisionPlan(inventory, new Set([weak.id, level1.id, trash.id]), header, 2, undefined, 0, undefined, undefined, { teamReports });
+  const preview = previewDualFilterShares({ items: inventory, discardShare: plan.discardDraft && filterShareFromDraft(plan.discardDraft), rescueShare: plan.rescueDraft && filterShareFromDraft(plan.rescueDraft) });
+  assert.deepEqual(preview.finalNewDiscardIds, [trash.id]);
+  assert.equal(plan.futureValueProtection?.targetShapeCount, 2);
+  const { futurePotentialYuhunIds: _, ...oldEntity } = entity;
+  const legacy = buildFutureValueProtection(inventory, [{ ...teamReports[0]!, entities: [oldEntity] }]);
+  assert.equal(legacy.legacyTargetCount, 1);
+  assert.equal(legacy.targetShapeCount, 2);
+});
+
+test("target-specific high starting rolls protect shapes outside the generic guard", () => {
+  const references = [1, 2, 3, 4, 5, 6].map(position => item(`reference-${position}`, {
+    position, level: 15, subStats: position === 4 ? { effectHit: .23 } : {},
+    mainStat: position === 4 ? "effectHit" : "hpPercent", mainValue: .55
+  }));
+  const weak = routineDrop("weak-hit", { position: 4, mainStat: "effectHit", subStats: { effectHit: .02 } });
+  const inventory = [...references, weak];
+  const request: ManualShikigamiCalculationInput = {
+    entityIndex: 0, shikigamiId: 1, shikigamiName: "控制", metricId: 2, suits: [], mainStats: { 4: ["effectHit"] }, ranges: [],
+    sixStarOnly: true, maxLevelOnly: true, highestStat: null, scope: "all", excludeOccupied: false, targetScore: null
+  };
+  const hero = { id: 1, name: "控制", panel: { attack: 2000, hp: 10000, defense: 500, speed: 120, crit: .1, critDamage: 1.5, effectHit: 0, effectResist: 0 } };
+  const teamReports = calculateTeamTargetBatch([{ id: "t", label: "队伍", manualTargets: [request] }], inventory, new Map([[hero.id, hero]]));
+  const generate = (reports: typeof teamReports) => buildDecisionPlan(inventory, new Set([weak.id]), header, 1, undefined, 0, undefined, undefined, { teamReports: reports });
+  assert.deepEqual(teamReports[0]?.entities[0]?.futurePotentialYuhunIds, [weak.id]);
+  assert.ok(generate([]).discardDraft);
+  assert.equal(generate(teamReports).discardDraft, null);
+});
+
+test("unseen speed and double-crit shapes require safe D/E replay; locked shapes prevent reuse without history", () => {
+  const protection = buildFutureValueProtection([], []);
+  const criteria = (input: FilterCriteriaDraft) => filterShareFromDraft({ headerHex: header, planKind: "discard", groups: [{ name: "回放", criteria: input }] }).groups[0]!.criteria;
+  const speedD = criteria({ stars: [6], levelRanges: ["0-2"], types: ["针女"], positions: [1, 3], subStats: [{ stat: "speed", requirement: "include" }], subStatCounts: ["3"] });
+  assert.equal(validateFutureValueProtection(protection, [speedD], []), false);
+  assert.equal(validateFutureValueProtection(protection, [speedD], [criteria({ positions: [1] }), criteria({ positions: [3] })]), true);
+  const critD = criteria({ stars: [6], levelRanges: ["0-2"], types: ["狂骨"], positions: [6], subStatCounts: ["4"], subStats: [{ stat: "crit", requirement: "include" }, { stat: "critDamage", requirement: "include" }] });
+  assert.equal(validateFutureValueProtection(protection, [critD], []), false);
+  assert.equal(validateFutureValueProtection(protection, [critD], [critD]), true);
+  const reusable = routineDrop("release");
+  const old = buildDecisionPlan([reusable], new Set([reusable.id]), header, 1, undefined, 0, undefined, undefined, {});
+  const reuseSupplement = { discard: old.discardDraft?.groups ?? [], rescue: old.rescueDraft?.groups ?? [] };
+  assert.ok(reuseSupplement.discard.length > 0);
+  const use = (items: readonly YyxYuhun[], allowed: readonly string[] = [reusable.id]) => buildDecisionPlan(items, new Set(allowed), header, 1, undefined, 0, undefined, undefined, { reuseSupplement });
+  assert.deepEqual(use([reusable]).discardDraft, old.discardDraft);
+  assert.throws(() => use([reusable, { ...reusable, id: "locked-fresh", lock: true }]), DecisionPlanReuseError);
+  assert.throws(() => use([reusable, { ...reusable, id: "kept" }]), DecisionPlanReuseError);
+  assert.throws(() => buildDecisionPlan([], new Set(), header, 1, undefined, 0, undefined, undefined, { reuseSupplement: { discard: [{ name: "旧规则", criteria: { levelRanges: ["15"] } }], rescue: [] } }), DecisionPlanReuseError);
+});
+
+test("forecast-informed rules keep the initial release and improve repeated cleanup on approved drop evidence", () => {
+  const drop = (id: string, changes: Partial<YyxYuhun> = {}) => item(id, { mainStat: "hpPercent", mainValue: .55, ...changes });
+  const items = [
+    ...Array.from({ length: 100 }, (_, i) => drop(`target-a-${i}`)),
+    ...Array.from({ length: 100 }, (_, i) => drop(`target-b-${i}`, { position: 4 })),
+    ...Array.from({ length: 20 }, (_, i) => drop(`historical-a-${i}`, { garbage: true })),
+    ...Array.from({ length: 180 }, (_, i) => drop(`historical-b-${i}`, { position: 4, garbage: true })),
+    drop("current-keep", { subStats: { speed: 3, effectHit: .04 }, initialSubStats: { speed: 3, effectHit: .04 } }),
+    drop("preset-drop", { name: "针女" }),
+    drop("preset-rescue", { name: "树妖", garbage: true })
+  ];
+  const wanted = new Set(items.filter(entry => entry.id.startsWith("target-")).map(entry => entry.id));
+  const historicalDiscardIds = new Set(items.filter(entry => entry.id.startsWith("historical-")).map(entry => entry.id));
+  const presetRules = [rule("d", "discard", "预设清理", ["针女"]), rule("e", "enhance", "预设捞回", ["树妖"])];
+  const generate = (inventory: readonly YyxYuhun[], optimize: boolean) => buildDecisionPlan(
+    inventory, wanted, header, 101, undefined, 0, { tiers: [], presetRules },
+    optimize ? { samples: buildCapacityDropProfile(inventory).samples, historicalDiscardIds } : undefined
+  );
+  const preview = (plan: ReturnType<typeof generate>) => previewDualFilterShares({
+    items,
+    discardShare: plan.discardDraft && filterShareFromDraft(plan.discardDraft),
+    rescueShare: plan.rescueDraft && filterShareFromDraft(plan.rescueDraft)
+  });
+  const baseline = generate(items, false);
+  const repeatable = generate(items, true);
+  const before = preview(baseline), after = preview(repeatable);
+  assert.equal(before.finalNewDiscardIds.length, 101);
+  assert.equal(after.finalNewDiscardIds.length, 101);
+  assert.deepEqual(after.finalNewDiscardIds.filter(id => !wanted.has(id)), ["preset-drop"]);
+  assert.deepEqual(after.incidentalRestoreIds, ["preset-rescue"]);
+  assert.deepEqual(repeatable.rescueDraft, baseline.rescueDraft);
+  assert.deepEqual(repeatable.discardDraft?.groups[0], baseline.discardDraft?.groups[0]);
+  assert.equal(repeatable.discardDraft?.groups.length, baseline.discardDraft?.groups.length);
+
+  const profile = buildCapacityDropProfile(items);
+  const forecast = (plan: ReturnType<typeof generate>) => forecastCapacity({
+    profile, firstFullDrops: 101, desiredFreeSlots: 100,
+    plan: { discard: plan.discardDraft ? filterShareFromDraft(plan.discardDraft).groups.map(group => group.criteria) : [], rescue: plan.rescueDraft ? filterShareFromDraft(plan.rescueDraft).groups.map(group => group.criteria) : [] }
+  });
+  const beforeForecast = forecast(baseline), afterForecast = forecast(repeatable);
+  assert.ok(Math.abs(beforeForecast.retainedPer100! - (profile.sampleSize - 121) / profile.sampleSize * 100) < 1e-10);
+  assert.ok(Math.abs(afterForecast.retainedPer100! - (profile.sampleSize - 281) / profile.sampleSize * 100) < 1e-10);
+  const beforeMedian = beforeForecast.finalFullDrops.median, afterMedian = afterForecast.finalFullDrops.median;
+  assert.ok(beforeMedian !== null && afterMedian !== null && afterMedian > beforeMedian);
+
+  // A projected locked piece or unapproved historical piece can veto the
+  // swap even though neither would change the initial capacity preview.
+  for (const change of [{ lock: true }, { garbage: true }]) {
+    const inventory = [...items, drop("protected-projection", { position: 4, ...change })];
+    assert.deepEqual(generate(inventory, true), generate(inventory, false));
+  }
+});
+
+test("long-term candidates can use repeated, approved historical shapes without any current new discard", () => {
+  const historical = (name: string, suits: Partial<YyxYuhun> = {}) => [1, 2].map(index => routineDrop(`${name}-${index}`, { name, garbage: true, ...suits }));
+  const approved = historical("招财猫");
+  const singleton = historical("三味").slice(0, 1);
+  const blockedByNormal = historical("火灵");
+  const blockedByLocked = historical("针女");
+  const mixed = historical("破势");
+  const futureValuable = historical("狂骨", { subStats: { crit: .03, critDamage: .04, attackPercent: .03 } });
+  const presetRescue = rule("e", "enhance", "预设捞回", ["树妖"]);
+  const rescue = routineDrop("rescue", { name: "树妖", garbage: true });
+  const inventory = [...approved, ...singleton, ...blockedByNormal, ...blockedByLocked, ...mixed, ...futureValuable, rescue,
+    routineDrop("normal", { name: "火灵" }), routineDrop("locked", { name: "针女", lock: true })];
+  const historicalDiscardIds = new Set([...approved, ...singleton, ...blockedByNormal, ...blockedByLocked, mixed[0]!, ...futureValuable].map(item => item.id));
+  const generate = (includeHistoricalOnly: boolean, stock = inventory) => buildDecisionPlan(stock, new Set(), header, 0, undefined, 0,
+    { tiers: [], presetRules: [presetRescue] }, { samples: buildCapacityDropProfile(stock).samples, historicalDiscardIds, includeHistoricalOnly });
+  const prior = generate(false), candidate = generate(true);
+  assert.equal(prior.discardDraft, null);
+  assert.equal(candidate.discardDraft?.groups.length, 1);
+  assert.equal(candidate.discardDraft?.groups[0]?.name, "D01|历史");
+  assert.deepEqual(candidate.rescueDraft, prior.rescueDraft);
+  const preview = (items: readonly YyxYuhun[]) => previewDualFilterShares({ items, discardShare: candidate.discardDraft && filterShareFromDraft(candidate.discardDraft), rescueShare: candidate.rescueDraft && filterShareFromDraft(candidate.rescueDraft) });
+  assert.deepEqual(preview(inventory).finalNewDiscardIds, []);
+  assert.deepEqual(preview(inventory).incidentalRestoreIds, [rescue.id]);
+  assert.deepEqual(preview(inventory.map(item => ({ ...item, lock: false, garbage: false }))).finalNewDiscardIds, approved.map(item => item.id));
+  assert.equal(generate(true, [...inventory, { ...approved[0]!, id: "unapproved-history" }]).discardDraft, null);
+});
 
 test("preset D/E decisions precede potential and unmatched items use their highest enabled strategy", () => {
   const items = [
@@ -491,7 +706,7 @@ test("five-star preset discards do not satisfy six-star capacity targets or spen
 
 test("capacity cap includes strategy-retained items and both summaries use final combined releases", () => {
   const workflow = new YuhunWorkflow();
-  const retained = Array.from({ length: 101 }, (_, index) => item(`eligible-${index}`, { name: index < 90 ? "火灵" : "针女" }));
+  const retained = Array.from({ length: 101 }, (_, index) => routineDrop(`eligible-${index}`, { name: index < 90 ? "火灵" : "针女" }));
   const items = [
     item("base"), ...retained, item("default", { name: "破势" }), item("legacy", { name: "狂骨" }), item("enhance", { name: "树妖" }),
     ...Array.from({ length: 5895 }, (_, index) => item(`locked-${index}`, { lock: true }))

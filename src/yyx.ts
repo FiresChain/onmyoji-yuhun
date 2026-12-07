@@ -20,6 +20,7 @@ export interface SnapshotHeroBase {
 
 export interface ParsedGameSnapshot {
   readonly format: "yyx" | "onmyoji-hub";
+  readonly accountKey?: string;
   readonly items: readonly YyxYuhun[];
   readonly heroBases: ReadonlyMap<number, SnapshotHeroBase>;
 }
@@ -375,7 +376,13 @@ export function parseYyxSnapshot(json: unknown): YyxYuhun[] {
   requireString(root.version, "version");
   requireString(root.timestamp, "timestamp");
   const data = requireRecord(root.data, "data");
-  return requireArray(data.hero_equips, "data.hero_equips").map(parseYuhun);
+  const items = requireArray(data.hero_equips, "data.hero_equips").map(parseYuhun);
+  const equipped = new Set<string>();
+  for (const hero of Array.isArray(data.heroes) ? data.heroes : []) {
+    if (Array.isArray(hero?.equips)) for (const id of hero.equips) if (typeof id === "string") equipped.add(id);
+  }
+  for (const item of items) if (equipped.has(item.id)) item.equipped = true;
+  return items;
 }
 
 /** Parse either a yyx snapshot or an OnmyojiHub/CBG export. */
@@ -384,5 +391,8 @@ export function parseGameSnapshot(json: unknown): ParsedGameSnapshot {
   if (Object.prototype.hasOwnProperty.call(root, "equip_desc")) return parseOnmyojiHubSnapshot(root);
   const items = parseYyxSnapshot(root);
   const data = requireRecord(root.data, "data");
-  return { format: "yyx", items, heroBases: parseYyxHeroBases(data) };
+  const player = data.player as UnknownRecord | null | undefined;
+  const usableId = (value: unknown) => typeof value === "string" ? value.trim().length > 0 : Number.isSafeInteger(value);
+  const accountKey = usableId(player?.id) && usableId(player?.server_id) ? JSON.stringify([String(player!.server_id), String(player!.id)]) : undefined;
+  return { format: "yyx", items, heroBases: parseYyxHeroBases(data), ...(accountKey ? { accountKey } : {}) };
 }

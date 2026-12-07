@@ -1,6 +1,9 @@
+import { meetsLongTermGoal, preferLongTermCandidate, searchLongTermQuotas, warrantsLongTermSwitch } from "./long-term-plan.js";
 import { calculateBaselineBundle, type DominanceThresholds } from "./baseline.js";
-import { buildDecisionPlan, type DecisionPlan } from "./decision-plan.js";
+import { buildFutureValueProtection } from "./future-value-protection.js";
+import { buildDecisionPlan, DecisionPlanReuseError, type DecisionPlan } from "./decision-plan.js";
 import { calculateYuhunCapacity, normalizeDesiredFreeSlots, normalizeRetainedImpactPercent, retainedImpactBudget } from "./capacity.js";
+import { buildCapacityDropProfile, DEFAULT_CAPACITY_MAX_DROPS, forecastCapacity, suggestLongTermFreeSlotTarget, type CapacityForecast } from "./capacity-forecast.js";
 import {
   decideSpeedCategories,
   FREQUENCY_BIAS_NOTICE,
@@ -85,6 +88,8 @@ export interface SnapshotSummaryDTO {
   readonly format?: "yyx" | "onmyoji-hub";
   readonly heroCount?: number;
   readonly importedAt: string;
+  /** True only for the identical file or a matching yyx server and player, within this worker. */
+  readonly continuesAccount?: boolean;
 }
 
 export interface InventoryQuery {
@@ -302,6 +307,15 @@ export interface GeneratePlanInput {
   readonly staticPolicy: StaticRetentionPolicy;
   /** Desired final free slots in the account inventory. */
   readonly desiredFreeSlots?: number;
+  /** Optional number of future six-star drops to keep this reserve through. */
+  readonly plannedDrops?: number;
+  readonly longTermReserve?: number;
+  readonly maximumRetainedPer100?: number;
+  readonly previousPresetCounts?: readonly [number, number];
+  readonly previousGroups?: {
+    readonly discard: readonly { name: string; criteria: FilterCriteria }[];
+    readonly rescue: readonly { name: string; criteria: FilterCriteria }[];
+  };
   readonly retainedImpactPercent?: number;
 }
 
@@ -366,6 +380,20 @@ export interface PlanSummaryDTO {
   readonly incidentalRestoreCount: number;
   readonly finalNewDiscardCount: number;
   readonly capacityProjection: CapacityProjectionDTO | null;
+  /** Earlier saved plans have no estimate until they are regenerated. */
+  readonly capacityForecast?: CapacityForecast;
+  readonly protectedPresetConflictCount?: number;
+  readonly presetConflicts?: readonly Pick<YuhunDecisionRowDTO, "row" | "suit" | "position" | "mainStat" | "subStatValues" | "matchedRuleNames">[];
+  readonly futureValueProtection?: DecisionPlan["futureValueProtection"];
+  readonly longTermGoal?: {
+    readonly reserve: number;
+    readonly maximumRetainedPer100?: number;
+    readonly previousPlan: "none" | "reused" | "replaced";
+    readonly candidatesChecked: number;
+    readonly plannedDrops: number;
+    readonly reached: boolean | null;
+    readonly baselineFreeSlots: number;
+  };
   readonly cleanupComparison: CleanupComparisonDTO | null;
   /** Capacity target used for this preview, when supplied by the UI. */
   readonly desiredFreeSlots?: number;
@@ -539,19 +567,20 @@ function mergeThresholds(parts: readonly DominanceThresholds[]): DominanceThresh
 function previewGroups(
   plan: DecisionPlan,
   items: readonly YyxYuhun[],
+  dropProfile: ReturnType<typeof buildCapacityDropProfile>,
   markedDiscardIds: ReadonlySet<string>,
   desiredFreeSlots: number | undefined,
   impact: { percent: number; ids: ReadonlySet<string>; budget: number; decisions: readonly YuhunDecisionRowDTO[] },
-  priority?: PriorityAnalysis
+  priority?: PriorityAnalysis,
+  forecastReserve = desiredFreeSlots,
+  horizonDrops?: number
 ): {
   summary: PlanSummaryDTO;
   checklist: ImportChecklistDTO;
 } {
-  const preview = previewDualFilterShares({
-    discardShare: plan.discardDraft === null ? null : filterShareFromDraft(plan.discardDraft),
-    rescueShare: plan.rescueDraft === null ? null : filterShareFromDraft(plan.rescueDraft),
-    items
-  });
+  const discardShare = plan.discardDraft && filterShareFromDraft(plan.discardDraft);
+  const rescueShare = plan.rescueDraft && filterShareFromDraft(plan.rescueDraft);
+  const preview = previewDualFilterShares({ discardShare, rescueShare, items });
   const groups: PreviewGroupDTO[] = [];
   for (const group of preview.discardMatch?.groups ?? []) {
     groups.push({ pool: "normal", code: "D", index: group.groupIndex, name: group.name, expected: group.matchedIds.length });
@@ -565,6 +594,7 @@ function previewGroups(
   appendRescue("historical-garbage", preview.incidentalRestoreMatch);
   appendRescue("combined", preview.rescueMatch);
   const finalDiscardIds = new Set(preview.finalNewDiscardIds);
+  const presetConflicts = new Set(plan.protectedPresetConflictIds);
   const strategyCounts = priority?.strategies.map(({ id }, index) => {
     const eligible = priority.eligible.get(id) ?? new Set<string>();
     const releasedCount = [...eligible].filter(candidate => finalDiscardIds.has(candidate)).length;
@@ -608,11 +638,26 @@ function previewGroups(
       incidentalRestoreCount: preview.incidentalRestoreIds.length,
       finalNewDiscardCount: preview.finalNewDiscardIds.length,
       capacityProjection,
+      protectedPresetConflictCount: plan.protectedPresetConflictCount,
+      ...(plan.futureValueProtection ? { futureValueProtection: plan.futureValueProtection } : {}),
+      ...(presetConflicts.size ? { presetConflicts: impact.decisions.filter(row => presetConflicts.has(items[row.row - 1]!.id))
+        .map(({ row, suit, position, mainStat, subStatValues, matchedRuleNames }) =>
+          ({ row, suit, position, mainStat, ...(subStatValues ? { subStatValues } : {}), matchedRuleNames })) } : {}),
+      capacityForecast: forecastCapacity({
+        profile: dropProfile,
+        plan: {
+          discard: discardShare?.groups.map(group => group.criteria) ?? [],
+          rescue: rescueShare?.groups.map(group => group.criteria) ?? []
+        },
+        firstFullDrops: capacityProjection.after.freeSlots,
+        ...(forecastReserve === undefined ? {} : { desiredFreeSlots: forecastReserve }),
+        ...(horizonDrops === undefined ? {} : { horizonDrops, includeRetainedAtHorizon: false })
+      }),
       cleanupComparison,
       retentionImpact: {
         percent: impact.percent, eligibleCount: impact.ids.size, budget: impact.budget,
-        actualPercent: impact.ids.size ? extraCleanupCount * 100 / impact.ids.size : 0,
-        affectedItems: impact.decisions.filter(row => finalDiscardIds.has(items[row.row - 1]!.id) && impact.ids.has(items[row.row - 1]!.id))
+        actualPercent: impact.ids.size ? [...finalDiscardIds].filter(id => impact.ids.has(id) && !presetConflicts.has(id)).length * 100 / impact.ids.size : 0,
+        affectedItems: impact.decisions.filter(row => finalDiscardIds.has(items[row.row - 1]!.id) && impact.ids.has(items[row.row - 1]!.id) && !presetConflicts.has(items[row.row - 1]!.id))
           .map(({ row, suit, position, mainStat, mainValue, subStatValues, reason, reasonTags }) => ({ row, suit, position, mainStat, reason, ...(mainValue === undefined ? {} : { mainValue }), ...(subStatValues === undefined ? {} : { subStatValues }), ...(reasonTags === undefined ? {} : { reasonTags }) }))
       },
       ...(priority && strategyCounts ? {
@@ -646,6 +691,8 @@ interface PriorityAnalysis {
 
 export class YuhunWorkflow {
   private items: YyxYuhun[] | null = null;
+  private accountKey: string | null = null;
+  private teamReports: readonly TeamCalculationReportDTO[] = [];
   private heroBases: ReadonlyMap<number, SnapshotHeroBase> = new Map();
   private summary: SnapshotSummaryDTO | null = null;
   private analysisKey: string | null = null;
@@ -680,10 +727,16 @@ export class YuhunWorkflow {
       if (parsed.items.length > MAX_SNAPSHOT_ITEMS) {
         workflowFailure("snapshot", "ITEM_LIMIT_EXCEEDED", `快照御魂数量超过 ${MAX_SNAPSHOT_ITEMS} 件限制`, "data.hero_equips");
       }
+      if (new Set(parsed.items.map(item => item.id)).size !== parsed.items.length) {
+        workflowFailure("snapshot", "DUPLICATE_EQUIPMENT_ID", "快照含有重复的御魂 ID，无法逐件核对弃置与保护，请重新导出快照");
+      }
+      const key = parsed.accountKey ?? null;
+      const continuesAccount = this.summary?.sha256 === sha256 || (key !== null && key === this.accountKey);
       this.resetSession();
+      this.accountKey = key;
       this.items = [...parsed.items];
       this.heroBases = parsed.heroBases;
-      this.summary = snapshotSummary(parsed.items, sha256, parsed.format, parsed.heroBases.size);
+      this.summary = { ...snapshotSummary(parsed.items, sha256, parsed.format, parsed.heroBases.size), continuesAccount };
       return this.summary;
     } catch (error) {
       return sanitizeError("snapshot", error);
@@ -717,7 +770,7 @@ export class YuhunWorkflow {
         retentionStrategies
       );
       this.impactEligibleIds = new Set(yuhunDecisions.flatMap((row, index) =>
-        row.disposition === "retain" && row.star === 6 && row.level === 0 && !row.locked && !row.garbage &&
+        row.disposition === "retain" && !row.teamSelected && !row.equipped && row.star === 6 && row.level === 0 && !row.locked && !row.garbage &&
         !(row.matchedRules ?? []).some(rule => rule.pool === "enhance") ? [this.items![index]!.id] : []));
       diagnosticStage("decision-rows", decisionRowsStartedAt);
       for (const row of yuhunDecisions) for (const tag of row.reasonTags ?? [row.reason]) increment(reasonCounts, tag);
@@ -787,6 +840,8 @@ export class YuhunWorkflow {
           }
         } : {})
       };
+      this.teamReports = input.teamReports ?? [];
+      this.planCache.clear();
       this.yuhunDecisions = yuhunDecisions;
       this.markedDiscardIds = markedDiscardIds;
       this.analysisKey = key;
@@ -899,35 +954,129 @@ export class YuhunWorkflow {
       // local semantic drafts; the UI omits it when calling the encode API.
       const headerHex = input.headerHex ?? "00".repeat(16);
       const priority = this.priorityAnalysis;
-      const desiredFreeSlots = input.desiredFreeSlots === undefined ? undefined
-        : normalizeDesiredFreeSlots(input.desiredFreeSlots, (this.analysis?.markedDiscardProjection.discardCount ?? 0) + (this.analysis?.strategyEligibleCount ?? 0));
+      const candidateCount = (this.analysis?.markedDiscardProjection.discardCount ?? 0) + (this.analysis?.strategyEligibleCount ?? 0);
+      const desiredFreeSlots = input.desiredFreeSlots === undefined ? undefined : normalizeDesiredFreeSlots(input.desiredFreeSlots, candidateCount);
+      const plannedDrops = input.plannedDrops ?? 0;
+      if (!Number.isSafeInteger(plannedDrops) || plannedDrops < 0 || plannedDrops > DEFAULT_CAPACITY_MAX_DROPS) throw new Error(`计划获取件数须为 0 至 ${DEFAULT_CAPACITY_MAX_DROPS} 的整数`);
       const before = inventoryCapacity(this.items);
-      const requiredRelease = desiredFreeSlots === undefined ? undefined
-        : Math.max(0, before.totalCount + desiredFreeSlots - before.capacity);
       if (input.retainedImpactPercent !== undefined && (!Number.isFinite(input.retainedImpactPercent) || input.retainedImpactPercent < 0 || input.retainedImpactPercent > 100)) throw new Error("允许影响比例必须在 0–100% 之间");
       const retainedImpactPercent = normalizeRetainedImpactPercent(input.retainedImpactPercent ?? 0);
       const impactBudget = retainedImpactBudget(this.impactEligibleIds.size, retainedImpactPercent);
-      const planInput = { headerHex, desiredFreeSlots, retainedImpactPercent };
-      const planKey = JSON.stringify({ planInput, analysisKey: this.analysisKey });
-      const cached = this.planCache.get(planKey);
-      const plan = cached?.plan ?? buildDecisionPlan(this.items, this.markedDiscardIds, headerHex, requiredRelease, this.impactEligibleIds, impactBudget, priority === null ? undefined : {
-        tiers: priority.strategies.filter(strategy => strategy.enabled).map(({ id }) => priority.eligible.get(id) ?? new Set<string>()).reverse(),
-        presetRules: priority.presetCoverage.rules,
-        ...(desiredFreeSlots === undefined ? {} : { desiredFreeSlots })
-      });
-      const preview = cached === undefined
-        ? previewGroups(plan, this.items, this.markedDiscardIds, desiredFreeSlots, { percent: retainedImpactPercent, ids: this.impactEligibleIds, budget: impactBudget, decisions: this.yuhunDecisions ?? [] }, priority ?? undefined)
-        : { summary: cached.summary, checklist: cached.checklist };
-      if (cached === undefined) {
-        this.planCache.set(planKey, { plan, summary: preview.summary, checklist: preview.checklist });
+      const reserve = input.longTermReserve ?? Math.max(1, desiredFreeSlots ?? 1);
+      const limit = input.maximumRetainedPer100;
+      if (plannedDrops && (!Number.isSafeInteger(reserve) || reserve < 1 || reserve > before.capacity)) throw new Error("长期预留空位须为仓容范围内的正整数");
+      if (limit !== undefined && (!Number.isFinite(limit) || limit < 0 || limit > 100)) throw new Error("每百件平均净留上限须在 0 至 100 之间");
+      const planInput = { headerHex, desiredFreeSlots, retainedImpactPercent, confirmed: input.staticPolicy.confirmed };
+      const basePlanKey = JSON.stringify(planInput);
+      const planKey = plannedDrops ? JSON.stringify([basePlanKey, plannedDrops, reserve, limit, input.previousGroups, input.previousPresetCounts]) : basePlanKey;
+      let cached = this.planCache.get(planKey);
+      if (!cached) {
+        const items = this.items, marked = this.markedDiscardIds;
+        const profile = buildCapacityDropProfile(items);
+        const protection = buildFutureValueProtection(items, this.teamReports);
+        const decisions = this.yuhunDecisions ?? [];
+        const historicalDiscardIds = new Set(decisions.filter(row =>
+          row.garbage && !row.locked && row.star === 6 && row.level === 0 && row.disposition === "discard"
+        ).map(row => items[row.row - 1]!.id));
+        const impact = { percent: retainedImpactPercent, ids: this.impactEligibleIds, budget: impactBudget, decisions };
+        const previews = new Map<string, ReturnType<typeof previewGroups>>();
+        type PreviousGroups = NonNullable<GeneratePlanInput["previousGroups"]>;
+        const generateAt = (initialTarget: number | undefined, future: boolean, reuseSupplement?: PreviousGroups) => {
+          const requiredRelease = initialTarget === undefined ? undefined : Math.max(0, before.totalCount + initialTarget - before.capacity);
+          const plan = buildDecisionPlan(items, marked, headerHex, requiredRelease, this.impactEligibleIds, impactBudget, priority === null ? undefined : {
+            tiers: priority.strategies.filter(strategy => strategy.enabled).map(({ id }) => priority.eligible.get(id) ?? new Set<string>()).reverse(),
+            presetRules: priority.presetCoverage.rules,
+            ...(initialTarget === undefined ? {} : { desiredFreeSlots: initialTarget })
+          }, future ? { samples: profile.samples, historicalDiscardIds, includeHistoricalOnly: true } : undefined, {
+            teamReports: this.teamReports, protection, ...(priority ? { retentionStrategies: priority.strategies } : {}),
+            ...(reuseSupplement ? { reuseSupplement } : {})
+          });
+          const fingerprint = JSON.stringify([plan.discardDraft?.groups, plan.rescueDraft?.groups]);
+          let preview = previews.get(fingerprint);
+          if (!preview) {
+            preview = previewGroups(plan, items, profile, marked, desiredFreeSlots, impact, priority ?? undefined, plannedDrops ? reserve : desiredFreeSlots, plannedDrops || undefined);
+            previews.set(fingerprint, preview);
+          }
+          return { plan, ...preview };
+        };
+        cached = generateAt(desiredFreeSlots, false);
+        if (plannedDrops > 0) {
+          const baseline = cached.summary.capacityForecast!;
+          let verifiedPrevious: ReturnType<typeof generateAt> | undefined;
+          let previousPlan: NonNullable<PlanSummaryDTO["longTermGoal"]>["previousPlan"] = input.previousGroups ? "replaced" : "none";
+          const evaluation = (summary: PlanSummaryDTO) => ({
+            forecast: summary.capacityForecast!, ruleCount: summary.discardGroupCount + summary.rescueGroupCount,
+            discardedCount: summary.capacityProjection!.discardCount,
+            releasedByPriority: summary.strategyRetention?.strategies.map(s => s.releasedCount) ?? [],
+            affectedCount: summary.retentionImpact!.affectedItems.length
+          });
+          if (input.previousGroups && priority) {
+            const previous = input.previousGroups;
+            const prefixSize = (pool: "discard" | "enhance", groups: PreviousGroups["discard"]) => {
+              const expected = priority.presetCoverage.rules.filter(rule => rule.pool === pool).map(rule => ({ name: rule.label, criteria: rule.criteria }));
+              const normalize = (list: PreviousGroups["discard"]) => JSON.stringify(filterShareFromDraft({ headerHex, planKind: pool, groups: [...list] }).groups);
+              return normalize(groups.slice(0, expected.length)) === normalize(expected) ? expected.length : -1;
+            };
+            const d = prefixSize("discard", previous.discard), e = prefixSize("enhance", previous.rescue);
+            if (d >= 0 && e >= 0 && d === input.previousPresetCounts?.[0] && e === input.previousPresetCounts?.[1] && previous.discard.length <= 60 && previous.rescue.length <= 60) {
+              try {
+                const prior = generateAt(desiredFreeSlots, true, { discard: previous.discard.slice(d), rescue: previous.rescue.slice(e) });
+                if (!prior.summary.protectedPresetConflictCount && prior.summary.capacityForecast!.status !== "insufficient-sample") verifiedPrevious = prior;
+                if (verifiedPrevious &&
+                    (meetsLongTermGoal(prior.summary.capacityForecast!, plannedDrops, limit) === true ||
+                    !preferLongTermCandidate(evaluation(cached.summary), evaluation(prior.summary), plannedDrops, limit))) {
+                  cached = prior;
+                  previousPlan = "reused";
+                }
+              } catch (error) {
+                // A pair valid on its previous snapshot can fail today's protection checks.
+                if (!(error instanceof DecisionPlanReuseError)) throw error;
+              }
+            }
+          }
+          if (!cached.summary.protectedPresetConflictCount && profile.sampleSize >= baseline.minimumSourceSampleSize &&
+              !meetsLongTermGoal(cached.summary.capacityForecast!, plannedDrops, limit)) {
+            const maximum = Math.min(before.capacity, before.capacity - before.totalCount +
+              (this.analysis?.markedDiscardProjection.discardCount ?? 0) + Math.min(impactBudget, this.analysis?.strategyEligibleCount ?? impactBudget));
+            const start = baseline.firstFullDrops;
+            const guess = suggestLongTermFreeSlotTarget({ baseline, desiredFreeSlots: reserve, horizonDrops: plannedDrops, maximumInitialFreeSlots: maximum });
+            searchLongTermQuotas(start, maximum, guess, target => {
+              const candidate = generateAt(target, true);
+              if (preferLongTermCandidate(evaluation(candidate.summary), evaluation(cached!.summary), plannedDrops, limit)) {
+                cached = candidate;
+                previousPlan = input.previousGroups ? "replaced" : "none";
+              }
+              return meetsLongTermGoal(candidate.summary.capacityForecast!, plannedDrops, limit) === true;
+            });
+          }
+          if (verifiedPrevious && previousPlan === "replaced" &&
+              !warrantsLongTermSwitch(evaluation(verifiedPrevious.summary), evaluation(cached.summary), plannedDrops, limit)) {
+            cached = verifiedPrevious;
+            previousPlan = "reused";
+          }
+          if (input.previousGroups && previousPlan === "replaced" && !cached.summary.protectedPresetConflictCount) {
+            const matches = (draft: DecisionPlan["discardDraft"], groups: PreviousGroups["discard"]) =>
+              JSON.stringify(draft ? filterShareFromDraft(draft).groups.map(({ name, criteria }) => ({ name, criteria })) : []) === JSON.stringify(groups);
+            if (matches(cached.plan.discardDraft, input.previousGroups.discard) && matches(cached.plan.rescueDraft, input.previousGroups.rescue)) previousPlan = "reused";
+          }
+          cached = { ...cached, summary: { ...cached.summary, longTermGoal: {
+            plannedDrops, reserve, previousPlan, candidatesChecked: previews.size,
+            ...(limit === undefined ? {} : { maximumRetainedPer100: limit }),
+            baselineFreeSlots: baseline.firstFullDrops,
+            reached: !cached.summary.protectedPresetConflictCount && meetsLongTermGoal(cached.summary.capacityForecast!, plannedDrops, limit)
+          } } };
+        }
+        if (this.planCache.size >= 12) this.planCache.delete(this.planCache.keys().next().value!);
+        this.planCache.set(planKey, cached);
       }
-      this.draftPlan = plan;
+      const { plan } = cached;
+      this.draftPlan = { ...plan, manifest: { ...plan.manifest, policy: { ...plan.manifest.policy, confirmed: input.staticPolicy.confirmed } } };
       this.planInput = null;
-      this.planSummary = preview.summary;
-      this.checklist = preview.checklist;
+      this.planSummary = cached.summary;
+      this.checklist = cached.checklist;
       this.simulation = null;
       return {
-        summary: preview.summary,
+        summary: cached.summary,
         discardDraft: plan.discardDraft,
         rescueDraft: plan.rescueDraft
       };
@@ -1087,7 +1236,7 @@ export class YuhunWorkflow {
       groupLimitValid: this.planSummary !== null && this.planSummary.discardGroupCount <= 60 && this.planSummary.rescueGroupCount <= 60,
       roundtripValid: this.planSummary?.roundtripWarnings.length === 0,
       previewComplete: this.planSummary !== null,
-      retainedItemsProtected: verifiedImpact && (this.priorityAnalysis === null ||
+      retainedItemsProtected: this.planSummary?.protectedPresetConflictCount === 0 && verifiedImpact && (this.priorityAnalysis === null ||
         (this.planSummary?.presetRulesPreserved === true && this.planSummary.presetCoverage?.historicalRestoreCount === this.planSummary.incidentalRestoreCount &&
           strategy?.releasedCount === extra && strategy?.strategies.every(entry => entry.releasedCount === (affectedByStrategy.get(entry.id) ?? 0)) === true)),
     };
@@ -1095,6 +1244,8 @@ export class YuhunWorkflow {
 
   resetSession(): void {
     this.items = null;
+    this.teamReports = [];
+    this.accountKey = null;
     this.heroBases = new Map();
     this.summary = null;
     this.analysisKey = null;

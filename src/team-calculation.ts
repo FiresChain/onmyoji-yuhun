@@ -40,7 +40,7 @@ export const TEAM_METRIC_NAMES = {
 } as const;
 
 /** Stable identifiers for performance comparisons across releases. */
-export const TEAM_CALCULATION_ALGORITHM_VERSION = "team-search-v3" as const;
+export const TEAM_CALCULATION_ALGORITHM_VERSION = "team-search-v4" as const;
 export const TEAM_CALCULATION_SEARCH_DEFAULTS = {
   maxCombinations: 5_000_000,
   beamWidth: 2_000,
@@ -208,6 +208,8 @@ export interface TeamCalculationEntityDTO {
   readonly potentialYuhunIds?: readonly string[];
   readonly potentialYuhunDetails?: readonly TeamCalculationYuhunDTO[];
   readonly potentialEvidence?: readonly TeamCalculationPotentialEvidenceDTO[];
+  /** Known low-level drop shapes that can improve only with better starting rolls or at +1/+2. */
+  readonly futurePotentialYuhunIds?: readonly string[];
   readonly constraints: readonly string[];
   readonly targetScoreRaw: unknown;
 }
@@ -265,7 +267,7 @@ const INDICATORS: Readonly<Record<number, Indicator>> = {
   12: "defenseOutput"
 };
 
-const SIX_STAR_MAIN_STAT_MAX: Readonly<Record<number, Partial<Record<StatId, number>>>> = {
+export const SIX_STAR_MAIN_STAT_MAX: Readonly<Record<number, Partial<Record<StatId, number>>>> = {
   1: { attack: 486 },
   2: { attackPercent: 0.55, hpPercent: 0.55, defensePercent: 0.55, speed: 57 },
   3: { defense: 104 },
@@ -590,7 +592,7 @@ function estimatePotentialEvaluationWork(
 ): number {
   const { requiredNames, requiredSetsFillAllSlots } = requiredSetFilterForTarget(target);
   return items.reduce((total, item) => {
-    if (item.level !== 0 || item.lock || !potentialCandidateAllowed(target, item, usedYuhunIds, requiredSetsFillAllSlots, requiredNames)) return total;
+    if (item.level > 2 || item.lock || !potentialCandidateAllowed(target, item, usedYuhunIds, requiredSetsFillAllSlots, requiredNames)) return total;
     // One compatibility comparison plus one pass per possible upgrade state.
     return Math.min(WORK_ESTIMATE_MAX, total + 1 + estimatedUpgradeStateCount(item));
   }, 0);
@@ -664,16 +666,20 @@ function calculatePotentialEvidence(
   requiredSetsFillAllSlots: boolean,
   requiredNames: ReadonlySet<string>,
   usedYuhunIds: ReadonlySet<string>
-): readonly TeamCalculationPotentialEvidenceDTO[] {
+): { evidence: readonly TeamCalculationPotentialEvidenceDTO[]; futureIds: readonly string[] } {
   const evidence = new Map<string, TeamCalculationPotentialEvidenceDTO>();
+  const futureIds = new Set<string>();
   const baseline = calculateIndicator(cappedPanel(baselinePanel), indicator);
   const baselineTolerance = Math.max(1, Math.abs(baseline)) * 1e-12;
   const references = bestBuild.filter((item) => item.level === 15);
   const referenceByPosition = new Map(references.map((item) => [item.position, item]));
   const stateCache = new Map<string, ReturnType<typeof enumerateMaximumUpgradeStates>>();
+  const bounds = Object.entries(effectiveConstraints) as Array<[PanelStatId, ValueConstraint]>;
+  const upperLimits = Object.fromEntries(bounds.map(([stat, { min: _min, ...limit }]) => [stat, limit]));
+  const lowerLimits = Object.fromEntries(bounds.map(([stat, { min }]) => [stat, min === undefined ? {} : { min }]));
 
   for (const candidate of items) {
-    if (candidate.level !== 0 || candidate.lock || !potentialCandidateAllowed(target, candidate, usedYuhunIds, requiredSetsFillAllSlots, requiredNames)) continue;
+    if (candidate.level > 2 || candidate.lock || !potentialCandidateAllowed(target, candidate, usedYuhunIds, requiredSetsFillAllSlots, requiredNames)) continue;
     const reference = referenceByPosition.get(candidate.position);
     if (reference === undefined) continue;
 
@@ -691,30 +697,48 @@ function calculatePotentialEvidence(
       ? "按相同套装属性或固有属性贡献比较，假设后续可凑齐套装；不是立即换装结果。"
       : "按候选御魂和最大成长计算潜力，不代表实际强化收益。";
 
-    const stateKey = `${candidate.level}|${Object.entries(candidate.subStats).sort(([left], [right]) => left.localeCompare(right)).map(([stat, value]) => `${stat}:${value}`).join(",")}`;
+    const stateKey = Object.entries(candidate.subStats).sort(([left], [right]) => left.localeCompare(right)).map(([stat, value]) => `${stat}:${value}`).join(",");
     const states = stateCache.get(stateKey) ?? enumerateMaximumUpgradeStates(candidate);
     stateCache.set(stateKey, states);
+    // Initial values contribute the same panel deltas on every enhancement
+    // path. The admissible high-roll interval avoids a second state search.
+    const extraRolls: Yuhun["subStats"] = {};
+    if (candidate.star === 6) for (const [stat, value] of Object.entries(candidate.subStats) as [StatId, number][]) {
+      if (value < SUB_STAT_MAX_ROLLS[stat]) extraRolls[stat] = SUB_STAT_MAX_ROLLS[stat] - value;
+    }
+    const highStart = Object.keys(extraRolls).length === 0 ? null : calculatePanel(hero.panel, [{ ...candidate, mainValue: 0, subStats: extraRolls, intrinsicStats: {} }], target.bonusStats);
+    const startPanel = highStart === null ? null : calculatePanel(hero.panel, [], target.bonusStats);
+    const delta = highStart === null || startPanel === null ? [] : (Object.keys(highStart) as PanelStatId[])
+      .filter(stat => highStart[stat] > startPanel[stat]).map(stat => [stat, highStart[stat] - startPanel[stat]] as const);
+    const upgradedBase = { ...candidate, name: scoringName, level: 15, mainValue: maximumMainValue(candidate, reference) };
     let bestUpperScore: number | null = null;
     let requiresNewSubstat = true;
+    let higherImprovement = false;
     for (const state of states) {
-      const upgraded: Yuhun = {
-        ...candidate,
-        name: scoringName,
-        level: 15,
-        mainValue: maximumMainValue(candidate, reference),
-        subStats: state.subStats
-      };
-      const upgradedBuild = scoringPieces.map(item => item.id === candidate.id ? upgraded : item);
-      const panel = cappedPanel(calculatePanel(hero.panel, upgradedBuild, target.bonusStats));
-      if (!matchesConstraints(panel, effectiveConstraints)) continue;
+      const upgraded = { ...upgradedBase, subStats: state.subStats };
+      const panel = cappedPanel(calculatePanel(hero.panel, scoringPieces.map(item => item.id === candidate.id ? upgraded : item), target.bonusStats));
       const score = calculateIndicator(panel, indicator);
-      if (score > baseline + baselineTolerance) {
+      if (score > baseline + baselineTolerance && matchesConstraints(panel, effectiveConstraints)) {
         bestUpperScore = Math.max(bestUpperScore ?? -Infinity, score);
         if (requiresNewSubstat && Object.keys(state.subStats).every(stat => Object.hasOwn(candidate.subStats, stat))) {
           requiresNewSubstat = false;
         }
+        if (candidate.level > 0) break;
+      }
+      if (!higherImprovement && bestUpperScore === null && delta.length && matchesConstraints(panel, upperLimits)) {
+        const higher = { ...panel };
+        for (const [stat, increase] of delta) higher[stat] += increase;
+        higher.crit = Math.min(1, higher.crit);
+        for (const [stat, limit] of bounds) higher[stat] = Math.min(higher[stat], limit.max ?? Infinity, limit.maxExclusive ?? Infinity);
+        // Interpolate within the interval. Using its upper edge is conservative
+        // when game roll values are discrete or the stat limit is exclusive.
+        higherImprovement = calculateIndicator(higher, indicator) > baseline + baselineTolerance && matchesConstraints(higher, lowerLimits);
       }
     }
+    if (candidate.star === 6 && (bestUpperScore === null || candidate.level > 0)) {
+      if (bestUpperScore !== null || higherImprovement) futureIds.add(candidate.id);
+    }
+    if (candidate.level > 0) continue;
     if (bestUpperScore !== null) {
       const relevantStats = Object.keys(candidate.subStats).filter(stat => {
         const probe = calculatePanel(hero.panel, [{ ...candidate, mainValue: 0, subStats: { [stat]: SUB_STAT_MAX_ROLLS[stat as StatId] }, intrinsicStats: {} }], target.bonusStats);
@@ -737,7 +761,7 @@ function calculatePotentialEvidence(
       });
     }
   }
-  return [...evidence.values()];
+  return { evidence: [...evidence.values()], futureIds: [...futureIds] };
 }
 
 function calculateTarget(
@@ -821,7 +845,7 @@ function calculateTarget(
   }
   const potentialStartedAt = now();
   const { requiredNames, requiredSetsFillAllSlots } = requiredSetFilterForTarget(target);
-  for (const evidence of calculatePotentialEvidence(
+  const potential = calculatePotentialEvidence(
     target,
     items,
     hero,
@@ -832,7 +856,8 @@ function calculateTarget(
     requiredSetsFillAllSlots,
     requiredNames,
     usedYuhunIds
-  )) addPotentialEvidence(potentialEvidenceMap, evidence);
+  );
+  for (const evidence of potential.evidence) addPotentialEvidence(potentialEvidenceMap, evidence);
   const potentialElapsedMs = Math.max(0, now() - potentialStartedAt);
   const potentialEvidence = [...potentialEvidenceMap.values()];
   const potentialYuhunIds = [...new Set(potentialEvidence.map((entry) => entry.yuhunId))];
@@ -883,6 +908,7 @@ function calculateTarget(
       potentialYuhunIds,
       potentialYuhunDetails: potentialYuhunIds.map((id) => items.find((item) => item.id === id)).filter((item): item is YyxYuhun => item !== undefined).map(itemDTO),
       potentialEvidence,
+      futurePotentialYuhunIds: potential.futureIds,
       constraints: constraintDescriptions(target, dynamicBounds),
       targetScoreRaw: target.targetScoreRaw
     },

@@ -238,15 +238,15 @@ This is the main configuration surface.
 - Strategy priority and retained-item impact percentage work together: priority
   selects the release order and the percentage caps the union of final released
   retain items across every tier. The percentage defaults to 0; its denominator
-  is retained, unlocked, nonhistorical six-star +0 inventory excluding every
-  enabled enhancement-rule match, and its budget rounds down to whole items.
+  is retained, unlocked, nonhistorical six-star +0 inventory excluding equipped
+  and selected pieces and every enabled enhancement-rule match, and its budget rounds down to whole items.
   Incremental hard protection and preset rescue matches cannot yield. Changes to
   the percentage invalidate only the generated plan. The free-slot limit still
   includes releasable strategy candidates; an allowance may leave a shortfall.
 - Preview displays the actual impact percentage, affected-item details, and
   per-strategy counts together. Restored priority plans without a verified
   percentage allowance must be regenerated; the independent plan library stays
-  intact.
+  intact. Plans predating the current protected-preset checks require regeneration.
 - Enabled preset D and E rules are copied unchanged as the prefixes of the
   generated codes: preserve names, criteria, order, and zero-match rules even
   when the quota is zero. Never narrow, merge, rename, or remove preset rules.
@@ -265,6 +265,26 @@ This is the main configuration surface.
   of E are documented in the internal research repository, not implemented as
   a multi-round execution UI. E is used to restore items from the discard pool,
   not to spend enhancement resources.
+- Long-term planning accepts a drop-count horizon, an independent reserve and
+  an optional maximum modeled mean retained per 100. The forecast reports
+  batch percentiles, first physical fill, reserve loss, projected free slots
+  and terminal fill. Timestamped +0 inventories use chronological blocks of
+  100 whole drops. Single-outcome or insufficient time coverage falls back to
+  a rate-uncertain IID model. The CLI fits the rules and model only on the
+  earlier split and replays held-out items with the resulting codes.
+- Long-term generation compares several initial quotas using signed current
+  capacity and a fixed random stream. Historical-only supplemental rules
+  require repeated approved examples and preserve the current pool. The
+  prior verified long-term pair is revalidated against the new inventory,
+  priorities, presets and future guards before reusing its code text.
+  An optional plan-library selection re-decodes the chosen pair for the same checks.
+  Confirmed same-account yyx replacements keep preferences and the automatic pair.
+- Current equipped and selected pieces cannot yield. Explicit preset
+  conflicts block encoding/export and identify the affected inventory rows.
+  Supplemental rules check net D/E against generic valuable shapes and known
+  target, equipment and lock shapes in the game's shared level 0–2 band.
+  Future-only risk in user presets is reported separately. Legacy personal
+  reports need recalculation to add initial-roll evidence.
 - `src/filter-optimization.ts` generalizes exact rules against the current
   inventory using the shared preview matcher. It compares exact and merged
   pure-D coverage, then jointly expands D through safe E protection when the
@@ -305,8 +325,7 @@ This is the main configuration surface.
   part of generation and copy/export eligibility.
 - Copying/downloading codes and exporting the mobile handoff remain disabled
   until every strict gate passes: valid snapshot/targets/policy/header, group
-  limit, lossless codec round trip, account preview, Tier 0 proof, and selected
-  risk-tier simulation.
+  limit, lossless codec round trip, account preview, protected pieces and the verified retained-item allowance.
 
 ### 5. Plan Comparison (`ui/src/views/compare.vue`)
 

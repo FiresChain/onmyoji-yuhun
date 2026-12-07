@@ -3,7 +3,7 @@ import { filterShareFromDraft } from "./rules.js";
 import { canonicalYuhunName } from "./mappings.js";
 import type { RetentionStrategyId, RetentionStrategySetting } from "./retention-strategies.js";
 import type { FilterCriteria, StatId, YuhunFilterShare } from "./types.js";
-import type { TeamCalculationPieceDTO, TeamCalculationReportDTO, TeamCalculationYuhunDTO } from "./team-calculation.js";
+import type { TeamCalculationPieceDTO, TeamCalculationPotentialEvidenceDTO, TeamCalculationReportDTO, TeamCalculationYuhunDTO } from "./team-calculation.js";
 import type { YyxYuhun } from "./yyx.js";
 import type { YuhunPotentialStrategy } from "./yuhun-potential.js";
 
@@ -67,12 +67,52 @@ export interface YuhunDecisionRowDTO {
   readonly locked: boolean;
   readonly garbage: boolean;
   readonly disposition: YuhunDecisionDisposition;
+  readonly teamSelected?: true;
+  readonly equipped?: true;
   readonly retentionStrategyId?: RetentionStrategyId;
   readonly reason: string;
   readonly reasonTags?: readonly string[];
   readonly matchedRules?: readonly AnalysisRuleInput[];
   readonly matchedRuleNames: readonly string[];
   readonly potentialTargets: readonly YuhunPotentialTarget[];
+}
+
+export function selectedTeamYuhunIds(reports: readonly TeamCalculationReportDTO[]): ReadonlySet<string> {
+  const selected = new Set<string>();
+  for (const report of reports) {
+    for (const id of report.reservedYuhunIds ?? []) selected.add(id);
+    for (const entity of report.entities) {
+      if (entity.status !== "success") continue;
+      for (const piece of entity.pieces) if (piece.yuhunId !== undefined) selected.add(piece.yuhunId);
+    }
+  }
+  return selected;
+}
+
+function upgradeStrategy(item: YyxYuhun, evidence: Pick<TeamCalculationPotentialEvidenceDTO, "requiresNewSubstat" | "referenceSuit" | "equivalentSuit">): RetentionStrategyId | undefined {
+  if (evidence.requiresNewSubstat === true) return "new-substat";
+  if (evidence.requiresNewSubstat !== false || evidence.referenceSuit === null) return undefined;
+  const equivalentSuit = evidence.equivalentSuit ?? canonicalYuhunName(item.name) !== canonicalYuhunName(evidence.referenceSuit);
+  return equivalentSuit ? "equivalent-suit" : "direct-improvement";
+}
+
+export function activeUpgradeYuhunIds(
+  items: readonly YyxYuhun[], reports: readonly TeamCalculationReportDTO[], settings?: readonly RetentionStrategySetting[]
+): ReadonlySet<string> {
+  const source = new Map(items.map(item => [item.id, item]));
+  const enabled = new Set(settings?.filter(setting => setting.enabled).map(setting => setting.id));
+  const ids = new Set<string>();
+  for (const report of reports) for (const entity of report.entities) {
+    if (entity.status !== "success") continue;
+    for (const evidence of entity.potentialEvidence ?? []) {
+      if (evidence.strategy !== "upgrade-upper-bound" || evidence.upperScore === null || evidence.baselineScore === null || evidence.upperScore <= evidence.baselineScore) continue;
+      const item = source.get(evidence.yuhunId);
+      if (item === undefined) continue;
+      const strategy = upgradeStrategy(item, evidence);
+      if (settings === undefined || strategy === undefined || enabled.has(strategy)) ids.add(item.id);
+    }
+  }
+  return ids;
 }
 
 function emptyRuleMatches(): { discard: string[]; enhance: string[] } {
@@ -178,8 +218,7 @@ function potentialTargetsByItem(
 }
 
 /**
- * Resolve explicit filter rules first, then team improvement evidence.
- * Items without either remain retained.
+ * Keep selected lineup pieces, then resolve explicit rules and improvement evidence.
  */
 export function buildYuhunDecisionRows(
   items: readonly YyxYuhun[],
@@ -203,22 +242,22 @@ export function buildYuhunDecisionRows(
       matches.set(id, entry);
     }
   }
+  const selected = selectedTeamYuhunIds(teamReports);
   const potential = potentialTargetsByItem(teamReports, retentionStrategies ? matches : undefined);
   return items.map((item, index): YuhunDecisionRowDTO => {
     const ruleMatch = matches.get(item.id) ?? emptyRuleMatches();
     const matchedRuleNames = [...ruleMatch.enhance, ...ruleMatch.discard];
     const potentialTargets = potential.get(item.id) ?? [];
+    const teamSelected = selected.has(item.id);
     let retentionStrategyId: RetentionStrategyId | undefined;
     let hasPotential = potentialTargets.length > 0;
     if (retentionStrategies && hasPotential) {
       const matchedStrategies = new Set<RetentionStrategyId>();
       let unclassified = false;
       for (const target of potentialTargets) {
-        if (target.requiresNewSubstat === true) matchedStrategies.add("new-substat");
-        else if (target.requiresNewSubstat === false && target.referenceSuit !== null) {
-          const equivalentSuit = target.equivalentSuit ?? canonicalYuhunName(item.name) !== canonicalYuhunName(target.referenceSuit);
-          matchedStrategies.add(equivalentSuit ? "equivalent-suit" : "direct-improvement");
-        } else unclassified = true;
+        const strategy = upgradeStrategy(item, target);
+        if (strategy === undefined) unclassified = true;
+        else matchedStrategies.add(strategy);
       }
       // Older reports omit the enhancement-state evidence. Keep their items out of quota release.
       retentionStrategyId = unclassified ? undefined : retentionStrategies.find(strategy => strategy.enabled && matchedStrategies.has(strategy.id))?.id;
@@ -228,6 +267,10 @@ export function buildYuhunDecisionRows(
     let reason: string;
     if (item.lock) {
       reason = "已锁定";
+    } else if (teamSelected) {
+      reason = "阵容已选用";
+    } else if (item.equipped) {
+      reason = "式神已装备";
     } else if (ruleMatch.enhance.length > 0) {
       disposition = "retain";
       reason = ruleMatch.discard.length > 0 ? "弃置捞回" : "强化规则";
@@ -255,7 +298,9 @@ export function buildYuhunDecisionRows(
       locked: item.lock,
       garbage: item.garbage,
       disposition,
-      ...(retentionStrategyId === undefined || item.lock ? {} : { retentionStrategyId }),
+      ...(teamSelected ? { teamSelected: true as const } : {}),
+      ...(item.equipped ? { equipped: true as const } : {}),
+      ...(retentionStrategyId === undefined || item.lock || teamSelected || item.equipped ? {} : { retentionStrategyId }),
       reason,
       reasonTags: [...new Set([reason, ...(hasPotential ? ["阵容提升"] : [])])],
       matchedRules: matchedRules.get(item.id) ?? [],
