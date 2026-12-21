@@ -1,6 +1,7 @@
 {
   "name": "@fireschain/onmyoji-yuhun",
   "version": "0.1.0",
+  "license": "SEE LICENSE IN LICENSE",
   "private": true,
   "type": "module",
   "description": "Codec and calculation tools for Onmyoji yuhun data",

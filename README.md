@@ -54,7 +54,9 @@ node --import tsx scripts/forecast-capacity.ts /path/to/snapshot.json 500 5000 5
 
 ## License
 
-代码以 MIT License 发布，第三方素材和数据遵循各自来源的许可说明。
+自本次许可变更起，FiresChain 拥有版权的项目代码采用 [MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE)。该许可允许商业使用，但第 2 条排除了 Anthropic 等指定主体。
+
+[此前版本的 MIT 许可](https://github.com/FiresChain/onmyoji-yuhun/blob/61bb0f2728856b9551f61bfccab69f3e944e687a/LICENSE)继续适用于已按该许可授出的代码。第三方代码、依赖、素材和数据仍遵循各自的许可。
 
 ## 请求与用量边界
 
